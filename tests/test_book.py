@@ -81,6 +81,13 @@ def test_book_extraction(book, capsys):
     assert "jpeg" in fmts
     for im in result["images"]:
         assert (tmp_path / "images" / im["filename"]).exists()
+    # no orphaned / empty files (a failed JPX->PNG conversion used to
+    # leave a 0-byte file behind)
+    on_disk = {p.name for p in (tmp_path / "images").iterdir()}
+    assert on_disk == {im["filename"] for im in result["images"]}, \
+        f"orphan files: {sorted(on_disk - {im['filename'] for im in result['images']})}"
+    for p in (tmp_path / "images").iterdir():
+        assert p.stat().st_size > 0, f"empty image file: {p.name}"
     # every image file is referenced from at least one page
     referenced = {b["image_id"] for p in result["pages"] for b in p["blocks"]
                   if b.get("type") == "image" and b.get("image_id")}

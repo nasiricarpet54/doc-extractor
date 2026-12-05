@@ -495,18 +495,31 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
                        "pages": [page_no], "width": info["width"], "height": info["height"],
                        "format": ext, "original": True, "bytes": len(data)}
             else:
-                # JBIG2 / JPEG2000 etc: convert to PNG so it stays viewable
+                # JBIG2 / JPEG2000 etc: convert to PNG so it stays viewable.
+                # Pixmaps in exotic colorspaces (DeviceN, CMYK, alpha) cannot
+                # be written as PNG directly — normalize to Gray/RGB first.
+                # The file is written only on success: a failed conversion
+                # must not leave an empty file behind.
+                fname = f"{image_id}.png"
+                fpath = images_dir / fname
                 try:
                     pix = pymupdf.Pixmap(doc, xref)
-                    if pix.n > 4:
+                    if pix.alpha:
+                        pix = pymupdf.Pixmap(pix, 0)
+                    if pix.n == 1:
+                        if pix.colorspace != pymupdf.csGRAY:
+                            pix = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+                    elif pix.colorspace != pymupdf.csRGB:
                         pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-                    fname = f"{image_id}.png"
-                    pix.save(images_dir / fname)
+                    pix.save(fpath)
+                    if fpath.stat().st_size == 0:
+                        raise ValueError("empty PNG after conversion")
                     rec = {"id": image_id, "filename": fname, "page": page_no,
                            "pages": [page_no], "width": pix.width, "height": pix.height,
                            "format": f"png (converted from {ext})", "original": False,
-                           "bytes": (images_dir / fname).stat().st_size}
+                           "bytes": fpath.stat().st_size}
                 except Exception:
+                    fpath.unlink(missing_ok=True)
                     img_counter[0] -= 1
                     continue
             by_xref[xref] = rec
