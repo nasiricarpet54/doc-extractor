@@ -92,6 +92,26 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 نکته: پلن رایگان Railway بعد از پایان تریال، سرویس را بعد از چند دقیقه بی‌کاری می‌خواباند؛ اولین درخواست بعد از خواب چند ثانیه طول می‌کشد.
 
+## ربات تلگرام
+
+همان امکانات پنل وب، در تلگرام — ربات فقط یک کلاینت روی همین API است و منطق استخراج را تکرار نمی‌کند.
+
+**ساخت ربات:**
+1. در تلگرام به [@BotFather](https://t.me/BotFather) برو → `/newbot` → یک نام و یوزرنیم بده → **توکن** را بگیر (توکن را هیچ‌وقت در ریپو یا چت نگذار).
+2. در Railway یک **سرویس دوم از همین ریپو** بساز (همان پروژه، New Service → Deploy from GitHub repo) و Start Command را بگذار: `python -m app.bot` (دستور پیش‌فرض Dockerfile که وب‌اپ را بالا می‌آورد، جایگزین می‌شود).
+3. در همان سرویس، Variables را بگذار:
+   - `TELEGRAM_BOT_TOKEN` = توکن ربات
+   - `DOC_EXTRACTOR_URL` = آدرس عمومی سرویس وب (مثلاً `https://doc-extractor-production-XXXX.up.railway.app`) — اگر خالی بماند، همان آدرس پیش‌فرض استفاده می‌شود.
+4. دیپلوی کن؛ ربات با `/start` جواب می‌دهد.
+
+**کار با ربات:** فایل را بفرست (PDF ،DOCX ،EPUB ،HTML ،TXT ،MD) یا لینک مستقیم فایل را بفرست. ربات پیشرفت را نشان می‌دهد («در حال استخراج… ۴۰٪») و بعد خلاصهٔ فارسی (صفحه، کلمه، تصویر، جدول) + فایل‌ها را می‌فرستد: `full.txt` ،`document.md` ،`book.html` ،`extracted.json`، فایل Word (اگر سرور آن را بدهد) و ZIP کامل؛ دکمه‌های زیر خلاصه هم دانلود دوباره را می‌دهند.
+
+**محدودیت‌های تلگرام (محدودیت Bot API، نه این ربات):**
+- **دریافت فایل فقط تا ۲۰ مگابایت** — فایل بزرگ‌تر را تلگرام به ربات نمی‌رساند؛ برای آن‌ها لینک دانلود فایل را بفرست (API تا ۱۰۰ مگابایت قبول می‌کند).
+- **ارسال فایل فقط تا ۵۰ مگابایت** — خروجی بزرگ‌تر از تلگرام فرستاده نمی‌شود و ربات به‌جایش لینک دانلود وب را می‌دهد.
+
+اجرا روی کامپیوتر خودتان: `TELEGRAM_BOT_TOKEN=... python -m app.bot`
+
 ## تست‌ها
 
 ```bash
@@ -131,3 +151,37 @@ summarizing, no rewriting — for reuse in websites, mobile apps and programs.
 
 Run locally with `uvicorn app.main:app --port 8000`, or deploy on Railway —
 it auto-detects the `Dockerfile` (see Persian section above for steps).
+
+## Telegram bot
+
+The same features as the web panel, on Telegram — the bot is only a client
+over the same API and never duplicates extraction logic.
+
+**Setup:**
+1. Talk to [@BotFather](https://t.me/BotFather) → `/newbot` → get the
+   **token** (never put the token in the repo or in chat).
+2. In Railway, create a **second service from the same repo** (same project,
+   New Service → Deploy from GitHub repo) and set its Start Command to
+   `python -m app.bot` (it replaces the Dockerfile's default web command).
+3. In that service, set Variables:
+   - `TELEGRAM_BOT_TOKEN` = the bot token
+   - `DOC_EXTRACTOR_URL` = the public URL of the web service (e.g.
+     `https://doc-extractor-production-XXXX.up.railway.app`) — optional,
+     defaults to the live Railway app.
+4. Deploy; the bot answers `/start`.
+
+**Use:** send a file (PDF, DOCX, EPUB, HTML, TXT, MD) or paste a direct file
+link. The bot shows live progress, then a Persian summary (pages, words,
+images, tables) and sends the outputs as documents: `full.txt`,
+`document.md`, `book.html`, `extracted.json`, the Word file (when the server
+provides it) and the full ZIP; inline buttons under the summary re-download
+them.
+
+**Telegram limits (Bot API limits, not this bot's):**
+- **Receiving a file caps at 20 MB** — Telegram will not deliver a bigger
+  file to the bot; send a download link instead (the API accepts up to
+  100 MB).
+- **Sending a file caps at 50 MB** — bigger outputs are not sent via
+  Telegram; the bot gives the web download link instead.
+
+Run locally with `TELEGRAM_BOT_TOKEN=... python -m app.bot`
