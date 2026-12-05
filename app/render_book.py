@@ -50,8 +50,56 @@ def _style_css(style: dict, block: bool = True) -> str:
     return "; ".join(parts)
 
 
-def _block_html(b: dict, page_no: int, img_by_id: dict) -> str:
+def _overlay_svg(labels: list[dict], img_bbox: list[float],
+                 vector: bool) -> str:
+    """SVG overlay with an image's labels at their exact positions.
+
+    The viewBox is the picture's PDF bbox (points), so a label's
+    coordinates map 1:1 and the text scales with the picture. On a
+    vector-chart render the labels are also baked into the pixels
+    (partially, at the clip's edges), so each label gets a white backing
+    rect that covers the baked-in copy; on a raster picture the labels
+    sit directly on the photo, with no backing.
+    """
+    if not labels:
+        return ""
+    ix0, iy0, ix1, iy1 = img_bbox
+    w, h = max(1.0, ix1 - ix0), max(1.0, iy1 - iy0)
+    parts = [f'<svg class="lbls" viewBox="0 0 {w:.1f} {h:.1f}" '
+             f'preserveAspectRatio="none">']
+    for lbl in labels:
+        bb = lbl.get("bbox") or [0, 0, 0, 0]
+        style = lbl.get("style") or {}
+        fs = style.get("font_size") or max(8.0, (bb[3] - bb[1]) * 0.85)
+        cx = (bb[0] + bb[2]) / 2 - ix0
+        cy = (bb[1] + bb[3]) / 2 - iy0
+        fill = style.get("color") or "#1f2937"
+        weight = "700" if style.get("bold") else "400"
+        if vector:
+            parts.append(
+                f'<rect x="{bb[0] - ix0 - 2:.1f}" y="{bb[1] - iy0 - 2:.1f}" '
+                f'width="{bb[2] - bb[0] + 4:.1f}" height="{bb[3] - bb[1] + 4:.1f}" '
+                f'fill="#ffffff" rx="2"/>')
+        lines = (lbl.get("text") or "").split("\n")
+        n = len(lines)
+        y_first = cy - (n - 1) * fs * 0.7
+        tspans = "".join(
+            f'<tspan x="{cx:.1f}" y="{y_first + i * fs * 1.4:.1f}">{_esc(t)}</tspan>'
+            for i, t in enumerate(lines))
+        parts.append(
+            f'<text font-size="{fs:.1f}" font-weight="{weight}" fill="{_esc(fill)}" '
+            f'text-anchor="middle" dominant-baseline="central">{tspans}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _block_html(b: dict, page_no: int, img_by_id: dict,
+                labels_by_image: dict | None = None) -> str:
     t = b.get("type")
+    if t in ("text", "heading") and b.get("overlay_on"):
+        # drawn on its picture at its exact position, not as a paragraph
+        if b["overlay_on"] in img_by_id:
+            return ""
     style = b.get("style") or {}
     css = _style_css(style)
     attr = f' style="{css}"' if css else ""
@@ -88,9 +136,12 @@ def _block_html(b: dict, page_no: int, img_by_id: dict) -> str:
         img_id = b.get("image_id")
         if img_id and img_id in img_by_id:
             fname = img_by_id[img_id]["filename"]
-            return (f"<figure><img loading=\"lazy\" src=\"images/{_esc(fname)}\" "
-                    f"alt=\"{_esc(img_id)}\">"
-                    f"<figcaption>تصویر { _esc(img_id)} — صفحهٔ {page_no}</figcaption></figure>")
+            labels = (labels_by_image or {}).get(img_id, [])
+            svg = _overlay_svg(labels, b.get("bbox") or [0, 0, 0, 0],
+                               bool(b.get("vector")))
+            return (f"<figure><div class=\"img-wrap\"><img loading=\"lazy\" src=\"images/{_esc(fname)}\" "
+                    f"alt=\"{_esc(img_id)}\">{svg}</div>"
+                    f"<figcaption>تصویر {_esc(img_id)} — صفحهٔ {page_no}</figcaption></figure>")
         if b.get("src"):
             return (f"<figure><img loading=\"lazy\" src=\"{_esc(b['src'])}\" alt=\"image\">"
                     f"<figcaption>تصویر — صفحهٔ {page_no}</figcaption></figure>")
@@ -109,10 +160,14 @@ def render_book_html(result: dict) -> str:
         pno = page["page"]
         parts = [f"<section class=\"page\" id=\"page-{pno}\" data-page=\"{pno}\">",
                  f"<div class=\"page-badge\">صفحهٔ {pno}</div>"]
+        labels_by_image: dict[str, list[dict]] = {}
+        for b in page.get("blocks", []):
+            if b.get("overlay_on"):
+                labels_by_image.setdefault(b["overlay_on"], []).append(b)
         for b in page.get("blocks", []):
             if b.get("type") == "heading":
                 toc.append((pno, b.get("text", ""), int(b.get("level") or 1)))
-            parts.append(_block_html(b, pno, img_by_id))
+            parts.append(_block_html(b, pno, img_by_id, labels_by_image))
         parts.append("</section>")
         sections.append("\n".join(parts))
 
@@ -156,6 +211,10 @@ def render_book_html(result: dict) -> str:
   .para .line {{ display:block; }}
   figure {{ margin:20px 0; text-align:center; }}
   figure img {{ max-width:100%; border-radius:10px; border:1px solid var(--line); }}
+  .img-wrap {{ display:inline-block; position:relative; line-height:0; max-width:100%; }}
+  .img-wrap img {{ display:block; }}
+  .lbls {{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }}
+  .lbls text {{ font-family:"Vazirmatn",Tahoma,Arial,sans-serif; }}
   figcaption {{ font-size:12px; color:var(--muted); margin-top:6px; }}
   .tbl-wrap {{ overflow-x:auto; margin:14px 0; }}
   table {{ border-collapse:collapse; width:100%; font-size:14px; line-height:1.8; }}

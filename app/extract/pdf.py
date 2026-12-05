@@ -17,7 +17,24 @@ Design (v1, updated for the book-rebuild requirements):
   table GEOMETRY only; cell text is rebuilt from the position-corrected
   rawdict lines, because pdfminer cell text mixes logical and visual order
   within one table. Single-column "tables" (bordered text boxes) are dropped,
-  and RTL table rows are reversed to logical (right-to-left) order.
+  and RTL table rows are reversed to logical (right-to-left) order. A
+  "table" whose cells are (nearly) all empty is a vector chart's grid, not
+  a table: it is dropped, so it cannot veto the chart render or swallow
+  the chart's labels as table lines.
+- DOUBLE-STRUCK TEXT: InDesign draws some headings twice at the same place
+  (a bold simulation / duplicate layer). The copy is dropped at the char
+  level (same glyph, same bbox, different span), so «سفری» does not become
+  «سسففرریی», a lone «۰» does not become «۰\\n۰» in a table cell, and a page
+  number «۲۹» does not become «۲۹۲۹».
+- LABELS ON IMAGES: a short text block inside (or just outside) a picture's
+  bbox is a label ON that picture (a map number, a chart axis tick, a place
+  name), not a paragraph: it is marked overlay_on=<image_id> and rendered
+  at its exact position on the picture, instead of as a scattered
+  full-width paragraph.
+- VECTOR CHARTS: clusters of vector drawings are rendered to PNG; clusters
+  whose bboxes overlap are merged first, the clip is clamped to the page
+  and shrunk past non-label text at its edges, so the render holds the
+  chart's graphics only.
 - SCANNED PAGES: a page with < 20 chars of extractable text is rendered at
   300 DPI, OCR'd (Tesseract fas+eng, blocks marked ocr:true) and the render
   itself is saved as an efficient JPEG so the page image is not lost.
@@ -46,7 +63,6 @@ from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
 OCR_MIN_CHARS = 20
 OCR_DPI = 300
 OCR_JPEG_QUALITY = 82
-MAX_VECTOR_CLUSTERS_PER_PAGE = 4
 # an image smaller than this is dust/decoration, not a real picture
 MIN_IMAGE_PIXELS = 1024
 MIN_IMAGE_SIDE = 16
@@ -582,6 +598,106 @@ def _merge_fractions(lines: list[dict],
     return out
 
 
+def _bboxes_overlap_substantially(a: list[float], b: list[float],
+                                  x_frac: float = 0.4,
+                                  y_frac: float = 0.5) -> bool:
+    """True if a and b overlap by at least x_frac of the narrower width
+    and y_frac of the narrower height. Two copies of a double-drawn
+    text layer overlap that much (the page number '63' drawn twice,
+    offset by ~one glyph width, still overlaps ~48% in x, ~93% in y);
+    two distinct lines never do — they sit a full line height apart.
+    """
+    ox = min(a[2], b[2]) - max(a[0], b[0])
+    oy = min(a[3], b[3]) - max(a[1], b[1])
+    if ox <= 0 or oy <= 0:
+        return False
+    w = min(a[2] - a[0], b[2] - b[0])
+    h = min(a[3] - a[1], b[3] - b[1])
+    return ox >= x_frac * w and oy >= y_frac * h
+
+
+def _dedupe_duplicate_spans(spans: list[dict]) -> list[dict]:
+    """Drop the earlier copy of a span whose text is drawn twice at
+    (nearly) the same place. InDesign draws some text — page numbers,
+    headings — twice, the second copy offset by up to a glyph width
+    (same line, two spans, both '63'); only the later copy is visible
+    in the render (verified by ink measurement), so the later copy is
+    kept and its bbox is the one that matches what the reader sees.
+    """
+    out: list[dict] = []
+    for sp in spans:
+        text = "".join(ch.get("c", "") for ch in sp.get("chars", []))
+        dup_idx = None
+        for i, prev in enumerate(out):
+            ptext = "".join(ch.get("c", "") for ch in prev.get("chars", []))
+            if (ptext == text and text
+                    and _bboxes_overlap_substantially(
+                        prev.get("bbox") or [0, 0, 0, 0],
+                        sp.get("bbox") or [0, 0, 0, 0])):
+                dup_idx = i
+                break
+        if dup_idx is not None:
+            out[dup_idx] = sp
+        else:
+            out.append(sp)
+    return out
+
+
+def _dedupe_double_struck(raw: list[dict]) -> list[dict]:
+    """Drop double-struck chars: the same glyph drawn twice at the same
+    place (an InDesign bold-simulation / duplicate text layer). Without
+    this, a heading rebuilds with every letter doubled («سفری به تخت
+    جمشید» -> «سسففرریی ببهه تتخختت ججمششیید»), a lone «۰» becomes
+    «۰\\n۰» in a table cell, and a page number «۲۹» becomes «۲۹۲۹».
+
+    Only chars from DIFFERENT spans are deduped: chars sharing one
+    glyph bbox inside a single span (ligatures, whole-word glyphs such
+    as «ماما») are legitimate repeats and are kept.
+    """
+    if len(raw) < 2:
+        return raw
+    keep: list[dict] = []
+    for ch in raw:
+        dup = False
+        for k in keep:
+            if (k["c"] == ch["c"] and k["span"] != ch["span"]
+                    and abs(k["size"] - ch["size"]) <= 0.5
+                    and abs(k["x0"] - ch["x0"]) <= 0.75
+                    and abs(k["x1"] - ch["x1"]) <= 0.75
+                    and abs(k["y0"] - ch["y0"]) <= 0.75
+                    and abs(k["y1"] - ch["y1"]) <= 0.75):
+                dup = True
+                break
+        if not dup:
+            keep.append(ch)
+    return keep
+
+
+def _dedupe_duplicate_lines(lines: list[dict]) -> list[dict]:
+    """Drop a line that repeats an earlier line's text at (nearly) the
+    same position — a duplicate text layer, not content. The two strikes
+    of a page number can sit a few pt apart (one line at y 712.2, its
+    copy at y 710.8, offset ~4pt in x), so the test is bbox overlap,
+    not centre distance; a real second line is a full line height away
+    and never overlaps. The later copy is kept: it is the one visible
+    in the render (verified by ink measurement). Different positions
+    (a repeated heading, a table row) are kept."""
+    out: list[dict] = []
+    for ln in lines:
+        dup_idx = None
+        for i, prev in enumerate(out):
+            if (prev["text"] == ln["text"]
+                    and _bboxes_overlap_substantially(
+                        prev["bbox"], ln["bbox"])):
+                dup_idx = i
+                break
+        if dup_idx is not None:
+            out[dup_idx] = ln
+        else:
+            out.append(ln)
+    return out
+
+
 def _cell_text_from_chars(char_lines: list[list[dict]],
                            cell_bbox: list[float]) -> str:
     """Rebuild one table cell's text from the page's raw chars.
@@ -605,7 +721,14 @@ def _cell_text_from_chars(char_lines: list[list[dict]],
         if t:
             fragments.append((cy, t))
     fragments.sort(key=lambda f: f[0])
-    return "\n".join(t for _cy, t in fragments)
+    # a duplicate text layer rebuilds the same fragment twice at the
+    # same height («نخستین شهرها…» / «نخستین شهرها…»): keep one copy
+    deduped: list[tuple[float, str]] = []
+    for cy, t in fragments:
+        if any(t == dt and abs(cy - dcy) < 3.0 for dcy, dt in deduped):
+            continue
+        deduped.append((cy, t))
+    return "\n".join(t for _cy, t in deduped)
 
 
 def _split_line_by_gap(chars, line_chars, threshold: float
@@ -670,12 +793,12 @@ def _lines_of_page(page: pymupdf.Page,
             continue
         for line in block.get("lines", []):
             # (x0, x1, char, size, y1) in content order
-            chars: list[tuple[float, float, str, float, float]] = []
-            line_chars: list[dict] = []
+            raw_chars: list[dict] = []
             line_bold = False
             line_italic = False
             line_colors: list[int] = []
-            for span in line.get("spans", []):
+            for si, span in enumerate(
+                    _dedupe_duplicate_spans(line.get("spans", []))):
                 size = span.get("size", 0) or 0
                 flags = span.get("flags", 0) or 0
                 if flags & 16:
@@ -688,11 +811,17 @@ def _lines_of_page(page: pymupdf.Page,
                 for ch in span.get("chars", []):
                     c = ch.get("c", "")
                     if c:
-                        chars.append((ch["bbox"][0], ch["bbox"][2], c, size,
-                                      ch["bbox"][3]))
-                        line_chars.append({"x0": ch["bbox"][0], "x1": ch["bbox"][2],
-                                           "y0": ch["bbox"][1], "y1": ch["bbox"][3],
-                                           "c": c, "size": size})
+                        raw_chars.append({"x0": ch["bbox"][0], "x1": ch["bbox"][2],
+                                          "y0": ch["bbox"][1], "y1": ch["bbox"][3],
+                                          "c": c, "size": size, "span": si})
+            # double-struck text (the same glyph drawn twice at the same
+            # place) would rebuild as doubled letters — drop the copy
+            raw_chars = _dedupe_double_struck(raw_chars)
+            chars = [(rc["x0"], rc["x1"], rc["c"], rc["size"], rc["y1"])
+                     for rc in raw_chars]
+            line_chars = [{"x0": rc["x0"], "x1": rc["x1"], "y0": rc["y0"],
+                           "y1": rc["y1"], "c": rc["c"], "size": rc["size"]}
+                          for rc in raw_chars]
             if not chars:
                 continue
             # PyMuPDF merges two columns on one row into a single line:
@@ -719,6 +848,7 @@ def _lines_of_page(page: pymupdf.Page,
                 lines.append({"text": text, "size": gsize, "bold": line_bold,
                               "italic": line_italic, "color": color,
                               "bbox": [gx0, y0, gx1, y1]})
+    lines = _dedupe_duplicate_lines(lines)
     lines = _merge_math_rows(lines, table_bboxes)
     lines = _merge_fractions(lines, table_bboxes)
     # text column from lines outside tables; alignment per line vs the column
@@ -904,6 +1034,96 @@ def _group_lines(lines: list[dict], body_size: float,
 
 # ---------------------------------------------------------------- vector charts
 
+MAX_VECTOR_CLUSTERS_PER_PAGE = 8
+
+
+def _drawing_clusters(page: pymupdf.Page) -> list[list[dict]]:
+    """Group a page's vector drawings into clusters (single pass, then
+    merge clusters whose bboxes overlap — a single-pass grouping can
+    split one chart when a bar is drawn before the cluster grew to
+    cover it)."""
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return []
+    clusters: list[list[dict]] = []
+    for dr in drawings:
+        r = dr["rect"]
+        placed = False
+        for cl in clusters:
+            cx0 = min(x["rect"].x0 for x in cl)
+            cy0 = min(x["rect"].y0 for x in cl)
+            cx1 = max(x["rect"].x1 for x in cl)
+            cy1 = max(x["rect"].y1 for x in cl)
+            if r.x0 <= cx1 + 20 and r.x1 >= cx0 - 20 and r.y0 <= cy1 + 20 and r.y1 >= cy0 - 20:
+                cl.append(dr)
+                placed = True
+                break
+        if not placed:
+            clusters.append([dr])
+
+    def _bbox(cl: list[dict]) -> list[float]:
+        return [min(d["rect"].x0 for d in cl), min(d["rect"].y0 for d in cl),
+                max(d["rect"].x1 for d in cl), max(d["rect"].y1 for d in cl)]
+
+    def _touches(a: list[dict], b: list[dict], gap: float = 2.0) -> bool:
+        ax0, ay0, ax1, ay1 = _bbox(a)
+        bx0, by0, bx1, by1 = _bbox(b)
+        return (ax0 <= bx1 + gap and ax1 >= bx0 - gap
+                and ay0 <= by1 + gap and ay1 >= by0 - gap)
+
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                if _touches(clusters[i], clusters[j]):
+                    clusters[i].extend(clusters[j])
+                    del clusters[j]
+                    changed = True
+                    break
+            if changed:
+                break
+    return clusters
+
+
+def _shrink_clip_for_text(clip: list[float],
+                          text_blocks: list[dict] | None) -> list[float]:
+    """Shrink a chart clip so it does not bake in non-label text that
+    overlaps the clip's edges (e.g. the paragraph starting right below
+    a chart — its first line would otherwise appear half-cut at the
+    image's bottom edge, and again as flow text below it).
+
+    Only edge-adjacent text (starting within 25pt of the edge) shrinks
+    an edge, and never by more than 25pt, so the chart's own graphics
+    are never cut away. Label blocks are not shrunk past: they are drawn
+    over the image as overlays instead (see _attach_image_labels). A
+    block is used (not a bare line) so a short first line of a paragraph
+    is recognised as paragraph text, not as a label.
+    """
+    if not text_blocks:
+        return clip
+    x0, y0, x1, y1 = clip
+    for b in text_blocks:
+        if _is_label_block(b):
+            continue
+        bb = b.get("bbox") or [0, 0, 0, 0]
+        lx0, ly0, lx1, ly1 = bb
+        if lx1 <= x0 or lx0 >= x1 or ly1 <= y0 or ly0 >= y1:
+            continue  # does not overlap the clip at all
+        if y1 - 25 < ly0 < y1:
+            y1 = min(y1, ly0 - 2)
+        if y0 < ly1 < y0 + 25:
+            y0 = max(y0, ly1 + 2)
+        if x1 - 25 < lx0 < x1:
+            x1 = min(x1, lx0 - 2)
+        if x0 < lx1 < x0 + 25:
+            x0 = max(x0, lx1 + 2)
+    if x1 - x0 < 50 or y1 - y0 < 50:
+        return clip
+    return [x0, y0, x1, y1]
+
+
 def _is_chart_drawing(dr: dict) -> bool:
     """True if a drawing looks like chart graphics, not a table border.
 
@@ -924,49 +1144,39 @@ def _is_chart_drawing(dr: dict) -> bool:
 
 
 def _vector_chart_images(page: pymupdf.Page, out_dir: Path, img_counter: list[int],
-                         table_bboxes: list[list[float]] | None = None) -> list[dict]:
+                         table_bboxes: list[list[float]] | None = None,
+                         text_blocks: list[dict] | None = None) -> list[dict]:
     """Render clusters of vector drawings (charts) to PNG images.
 
     Groups drawings whose bboxes are close together; a cluster with many
     drawings and a decent area is rendered as an image block — unless it
-    is just table ruling lines or overlaps a detected table.
+    is just table ruling lines or overlaps a detected table. The clip is
+    clamped to the page (a drawing may extend far off-page) and shrunk
+    past non-label text at its edges, so the render holds the chart's
+    graphics only; the chart's labels are drawn over it as overlays.
     """
-    try:
-        drawings = page.get_drawings()
-    except Exception:
+    clusters = _drawing_clusters(page)
+    if sum(len(cl) for cl in clusters) < 5:
         return []
-    if len(drawings) < 5:
-        return []
-    clusters: list[list[dict]] = []
-    for dr in drawings:
-        r = dr["rect"]
-        placed = False
-        for cl in clusters:
-            cx0 = min(x["rect"].x0 for x in cl)
-            cy0 = min(x["rect"].y0 for x in cl)
-            cx1 = max(x["rect"].x1 for x in cl)
-            cy1 = max(x["rect"].y1 for x in cl)
-            if r.x0 <= cx1 + 20 and r.x1 >= cx0 - 20 and r.y0 <= cy1 + 20 and r.y1 >= cy0 - 20:
-                cl.append(dr)
-                placed = True
-                break
-        if not placed:
-            clusters.append([dr])
+    pw, ph = page.rect.width, page.rect.height
     blocks: list[dict] = []
     for cl in clusters[:MAX_VECTOR_CLUSTERS_PER_PAGE]:
         if len(cl) < 5:
             continue
         if not any(_is_chart_drawing(d) for d in cl):
             continue  # table borders / frames, not a chart
-        x0 = min(d["rect"].x0 for d in cl)
-        y0 = min(d["rect"].y0 for d in cl)
-        x1 = max(d["rect"].x1 for d in cl)
-        y1 = max(d["rect"].y1 for d in cl)
+        x0 = max(0.0, min(d["rect"].x0 for d in cl))
+        y0 = max(0.0, min(d["rect"].y0 for d in cl))
+        x1 = min(pw, max(d["rect"].x1 for d in cl))
+        y1 = min(ph, max(d["rect"].y1 for d in cl))
         if (x1 - x0) * (y1 - y0) < 2000:
             continue
         if table_bboxes and any(
                 _bboxes_overlap([x0, y0, x1, y1], tb) for tb in table_bboxes):
             continue  # overlaps a detected table
+        x0, y0, x1, y1 = _shrink_clip_for_text([x0, y0, x1, y1], text_blocks)
+        if (x1 - x0) * (y1 - y0) < 2000:
+            continue
         clip = pymupdf.Rect(x0, y0, x1, y1)
         pix = page.get_pixmap(dpi=200, clip=clip)
         img_counter[0] += 1
@@ -978,6 +1188,70 @@ def _vector_chart_images(page: pymupdf.Page, out_dir: Path, img_counter: list[in
             "width": pix.width, "height": pix.height, "vector": True,
         })
     return blocks
+
+
+# ---------------------------------------------------------------- image labels
+
+_LABEL_MAX_CHARS = 30
+_LABEL_MAX_WIDTH = 150.0
+_LABEL_MAX_LINES = 2
+# an image smaller than this is a decoration / icon, not a labelled figure
+_MIN_OVERLAY_IMAGE_AREA = 5000.0
+
+
+def _is_label_block(b: dict) -> bool:
+    """True for a short text block that annotates a picture — an axis
+    tick, a map name, a numbered marker — as opposed to a paragraph."""
+    if b.get("type") not in ("text", "heading"):
+        return False
+    text = b.get("text", "")
+    if not text or len(text) > _LABEL_MAX_CHARS:
+        return False
+    if text.count("\n") + 1 > _LABEL_MAX_LINES:
+        return False
+    bb = b.get("bbox") or [0, 0, 0, 0]
+    return (bb[2] - bb[0]) <= _LABEL_MAX_WIDTH
+
+
+def _attach_image_labels(blocks: list[dict]) -> int:
+    """Attach label-like text blocks to the image they annotate.
+
+    A short text block fully inside an image's bbox (expanded by a
+    small margin, so axis labels just outside a chart count too) is a
+    label ON that image, not a paragraph: mark it overlay_on=<image_id>
+    so renderers can draw it at its exact position on the picture
+    instead of as a scattered full-width paragraph with huge gaps.
+    Identical labels at the same position (a duplicate text layer) are
+    dropped outright. Returns the number of labels attached.
+    """
+    images = [b for b in blocks if b.get("type") == "image"
+              and b.get("source") != "ocr-render"]
+    attached = 0
+    seen: list[tuple[str, list[float]]] = []
+    for im in images:
+        ib = im.get("bbox") or [0, 0, 0, 0]
+        w, h = ib[2] - ib[0], ib[3] - ib[1]
+        if w * h < _MIN_OVERLAY_IMAGE_AREA:
+            continue
+        margin = min(45.0, 0.15 * max(w, h))
+        ex = [ib[0] - margin, ib[1] - margin, ib[2] + margin, ib[3] + margin]
+        for b in blocks:
+            if b.get("overlay_on") or not _is_label_block(b):
+                continue
+            bb = b.get("bbox") or [0, 0, 0, 0]
+            if bb[0] >= ex[0] and bb[1] >= ex[1] and bb[2] <= ex[2] and bb[3] <= ex[3]:
+                dup = any(b.get("text") == t
+                          and abs(bb[0] - sb[0]) <= 2 and abs(bb[1] - sb[1]) <= 2
+                          and abs(bb[2] - sb[2]) <= 2 and abs(bb[3] - sb[3]) <= 2
+                          for t, sb in seen)
+                if dup:
+                    b["__drop__"] = True
+                    continue
+                b["overlay_on"] = im.get("image_id")
+                seen.append((b.get("text"), bb))
+                attached += 1
+    blocks[:] = [b for b in blocks if not b.get("__drop__")]
+    return attached
 
 
 # ---------------------------------------------------------------- main entry
@@ -1131,6 +1405,7 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
     img_counter = [0]
     total_words = 0
     total_tables = 0
+    total_labels = 0
     skipped_masks = 0
     skipped_tiny = 0
     skipped_logos = 0
@@ -1230,9 +1505,57 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
             blocks.append({"type": "image", "image_id": image_id,
                            "bbox": bbox, "width": rec["width"], "height": rec["height"]})
 
+        # --- tables first (geometry only): a vector chart's gridlines
+        # look like a table to pdfplumber, so a "table" whose cells are
+        # (nearly) all empty is a chart, not a table — it must not veto
+        # the chart render or swallow the chart's labels as table lines.
+        # Cell text is rebuilt from the position-corrected rawdict lines
+        # (never taken from pdfplumber: its order mixes logical and
+        # visual order within one table).
+        all_tables = tables_by_page.get(pno, [])
+        lines, body_size, char_lines = _lines_of_page(
+            page, [t["bbox"] for t in all_tables])
+        plain = " ".join(ln["text"] for ln in lines)
+        page_fa = sum(len(ARABIC_LETTER.findall(ln["text"])) for ln in lines)
+        page_lat = sum(len(re.findall(r"[A-Za-z]", ln["text"])) for ln in lines)
+        real_tables: list[tuple[dict, list[list[str]]]] = []
+        for t in all_tables:
+            all_rows: list[list[str]] = []
+            for geo_row in t["rows_geo"]:
+                cells = [clean_text(_cell_text_from_chars(char_lines, cb))
+                         for cb in geo_row]
+                all_rows.append(cells)
+            n_total = sum(len(r) for r in all_rows)
+            n_full = sum(1 for r in all_rows for c in r if c.strip())
+            if n_total == 0 or n_full / n_total < 0.4:
+                continue  # chart grid / ruling box, not a table
+            rows = [r for r in all_rows if any(r)]
+            if not rows:
+                continue
+            # RTL tables read right-to-left: reverse each row to logical order
+            flat = " ".join(c for r in rows for c in r)
+            if len(ARABIC_LETTER.findall(flat)) > len(re.findall(r"[A-Za-z]", flat)):
+                rows = [list(reversed(r)) for r in rows]
+            # digits in cells follow the table's language
+            if ARABIC_LETTER.search(flat) or re.search(r"[A-Za-z]", flat):
+                table_lang = detect_lang(flat)
+            else:
+                table_lang = "fa" if page_fa >= page_lat else "en"
+            rows = [[normalize_digits(c, table_lang) for c in r] for r in rows]
+            real_tables.append((t, rows))
+        table_bboxes = [t["bbox"] for t, _rows in real_tables]
+
+        # grouped pass-1 blocks: the chart-clip shrink needs paragraph
+        # blocks (a short first line of a paragraph is paragraph text,
+        # not a label), so group here; the text branch regroups pass-2
+        # lines below
+        pass1_blocks = _group_lines(
+            [ln for ln in lines if not _inside_table(ln["bbox"], table_bboxes)],
+            body_size, "fa" if page_fa >= page_lat else "en")
+
         # --- vector charts (skip clusters that are table ruling lines)
-        table_bboxes = [t["bbox"] for t in tables_by_page.get(pno, [])]
-        for b in _vector_chart_images(page, images_dir, img_counter, table_bboxes):
+        for b in _vector_chart_images(page, images_dir, img_counter,
+                                      table_bboxes, pass1_blocks):
             images.append({"id": b["image_id"], "filename": b["image_id"] + ".png",
                            "page": page_no, "pages": [page_no],
                            "width": b["width"], "height": b["height"],
@@ -1240,10 +1563,6 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
             blocks.append(b)
 
         # --- text (or OCR when the page is effectively empty)
-        lines, body_size, char_lines = _lines_of_page(page, table_bboxes)
-        plain = " ".join(ln["text"] for ln in lines)
-        page_fa = sum(len(ARABIC_LETTER.findall(ln["text"])) for ln in lines)
-        page_lat = sum(len(re.findall(r"[A-Za-z]", ln["text"])) for ln in lines)
         if len(plain.strip()) < OCR_MIN_CHARS:
             ocr_blocks, render, ocr_status, ocr_words, ocr_plausible = _ocr_page(
                 page, images_dir, img_counter)
@@ -1281,32 +1600,18 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
                     "style": make_style(font_size=13, align="center"),
                 })
         else:
+            # rebuild the lines against the REAL tables only, so chart
+            # labels no longer fall inside a phantom table's bbox (and
+            # vanish from the text entirely)
+            lines, _, _ = _lines_of_page(page, table_bboxes)
             text_blocks = [ln for ln in lines if not _inside_table(ln["bbox"], table_bboxes)]
             grouped = _group_lines(text_blocks, body_size,
                                    "fa" if page_fa >= page_lat else "en")
             blocks.extend(grouped)
             total_words += sum(count_words(b["text"]) for b in grouped if "text" in b)
 
-        # --- tables (cell text rebuilt from the position-corrected lines)
-        for t in tables_by_page.get(pno, []):
-            rows: list[list[str]] = []
-            for geo_row in t["rows_geo"]:
-                cells = [clean_text(_cell_text_from_chars(char_lines, cb))
-                         for cb in geo_row]
-                if any(cells):
-                    rows.append(cells)
-            if not rows:
-                continue
-            # RTL tables read right-to-left: reverse each row to logical order
-            flat = " ".join(c for r in rows for c in r)
-            if len(ARABIC_LETTER.findall(flat)) > len(re.findall(r"[A-Za-z]", flat)):
-                rows = [list(reversed(r)) for r in rows]
-            # digits in cells follow the table's language
-            if ARABIC_LETTER.search(flat) or re.search(r"[A-Za-z]", flat):
-                table_lang = detect_lang(flat)
-            else:
-                table_lang = "fa" if page_fa >= page_lat else "en"
-            rows = [[normalize_digits(c, table_lang) for c in r] for r in rows]
+        # --- tables (real ones only; phantom chart grids were dropped above)
+        for t, rows in real_tables:
             total_tables += 1
             blocks.append({"type": "table", "rows": rows,
                            "bbox": [round(v, 1) for v in t["bbox"]]})
@@ -1314,14 +1619,20 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
         # order blocks in reading order (top-to-bottom; right-to-left
         # within a row band on RTL pages, left-to-right on Latin pages)
         blocks = _sort_blocks_reading_order(blocks)
+        # labels drawn on a picture are not paragraphs: attach them to
+        # their image so they render at their exact position on it
+        n_labels = _attach_image_labels(blocks)
+        total_labels += n_labels
         # paragraph spacing from the gaps to the neighbouring blocks
+        # (overlay labels are invisible in the flow: skip them here)
+        flow = [b for b in blocks if not b.get("overlay_on")]
         prev_bottom: float | None = None
-        for i, b in enumerate(blocks):
+        for i, b in enumerate(flow):
             bb = b.get("bbox")
             if b.get("type") in ("text", "heading") and "style" in b and bb:
                 sb = 0.0 if prev_bottom is None else max(0.0, bb[1] - prev_bottom)
                 b["style"]["space_before"] = round(sb, 1)
-                nxt = blocks[i + 1].get("bbox") if i + 1 < len(blocks) else None
+                nxt = flow[i + 1].get("bbox") if i + 1 < len(flow) else None
                 sa = 0.0 if not nxt else max(0.0, nxt[1] - bb[3])
                 b["style"]["space_after"] = round(sa, 1)
             if bb:
@@ -1339,6 +1650,7 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
         "images": images,
         "stats": {"pages": n_pages, "words": total_words,
                   "images": len(images), "tables": total_tables,
+                  "labels_on_images": total_labels,
                   "images_skipped_masks": skipped_masks,
                   "images_skipped_tiny": skipped_tiny,
                   "images_skipped_logos": skipped_logos},

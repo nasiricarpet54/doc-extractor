@@ -31,7 +31,11 @@ _ALIGN_MAP = {
 
 # a Word page is 8.5in wide with 1in margins: an image never exceeds 6.5in
 MAX_IMAGE_WIDTH_IN = 6.5
-FONT = "Vazirmatn"
+# Tahoma, not Vazirmatn: Word on Windows has no webfont to fetch, and a
+# missing font falls back to Times New Roman — which lacks Persian digits
+# (۰ becomes a bullet, ۷ misrenders) — while Tahoma ships with every
+# Windows Word install and covers Persian letters and digits fully.
+FONT = "Tahoma"
 
 
 def _set_bidi(paragraph) -> None:

@@ -118,6 +118,81 @@ def test_book_extraction(book, capsys):
     assert {"right", "center", "justify"} <= aligns, aligns
 
 
+def test_book_precision(book):
+    """Precision quality pass (2026-12-05): the user reported poor
+    output in MANY places — chart labels leaking as scattered text,
+    doubled letters/page numbers, a rainfall table and a savings table
+    to verify. All assertions are ground truth from the PDF's raw
+    characters, not from the old output."""
+    result, _tmp_path = book
+    stats = result["stats"]
+    # phantom tables (a bar chart's gridlines read as a table) are
+    # gone: 29 reported before the fix, 23 real tables after it
+    assert stats["tables"] == 23, stats
+    assert stats["labels_on_images"] >= 700, stats
+    text = _text_of(result)
+
+    # double-struck text: no doubled heading, no doubled page numbers
+    for bad in ("سسففرریی", "ببهه", "تتخختت",
+                "۲۹۲۹", "۵۳۵۳", "۶۳۶۳", "۸۵۸۵", "۵۵۵۵"):
+        assert bad not in text, f"doubled text left: {bad}"
+    assert "سفری به تخت جمشید" in text
+    # no cell holds a doubled lone zero («۰» drawn twice -> «۰\n۰»)
+    for p in result["pages"]:
+        for b in p["blocks"]:
+            assert "۰\n۰" not in b.get("text", ""), (p["page"], b)
+            if b.get("type") == "table":
+                for row in b["rows"]:
+                    for cell in row:
+                        assert "۰\n۰" not in cell, (p["page"], row)
+
+    # rainfall table (page 90): all 12 months, values correctly aligned
+    p90 = result["pages"][89]
+    rain = [b for b in p90["blocks"] if b.get("type") == "table"]
+    assert len(rain) == 1, rain
+    assert rain[0]["rows"][0] == ["ماه\u200cهای\u200cسال", "فروردین",
+                                  "اردیبهشت", "خرداد", "تیر", "مرداد",
+                                  "شهریور", "مهر", "آبان", "آذر", "دی",
+                                  "بهمن", "اسفند"]
+    assert rain[0]["rows"][1] == ["میلی\u200cمتر", "۱۳", "۵", "۰", "۰",
+                                  "۰", "۰", "۰", "۳", "۷", "۷", "۱۱",
+                                  "۱۲"]
+    # the rainfall chart itself renders as a vector image (it was
+    # vetoed by the phantom table before) with its labels as overlays
+    assert any(b.get("type") == "image" and b.get("vector")
+               for b in p90["blocks"]), p90["blocks"]
+    p90_overlays = {b["text"] for b in p90["blocks"] if b.get("overlay_on")}
+    assert {"۳۰", "۲۰", "۱۰", "۰", "فروردین", "اسفند"} <= p90_overlays, \
+        p90_overlays
+
+    # map page (page 24): the 9 map numbers are overlays on the map
+    # image, not scattered flow paragraphs
+    p24 = result["pages"][23]
+    p24_overlays = [b for b in p24["blocks"] if b.get("overlay_on")]
+    digits = {b["text"].strip("()") for b in p24_overlays}
+    assert {"۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"} <= digits, digits
+    p24_flow = [b["text"] for b in p24["blocks"]
+                if b.get("type") in ("text", "heading")
+                and not b.get("overlay_on")]
+    assert not any(len(t.strip("()")) == 1 and t.strip("()") in "۱۲۳۴۵۶۷۸۹"
+                   for t in p24_flow), p24_flow
+
+    # savings table (page 21): week 6 cost ۷٬۵۰۰ / savings ۱۷٬۵۰۰
+    # (25000−7500=17500), week 5 savings ۰, no 7th week
+    p21 = result["pages"][20]
+    savings = [b for b in p21["blocks"] if b.get("type") == "table"]
+    assert len(savings) == 1, savings
+    rows = savings[0]["rows"]
+    assert len(rows) == 9, rows  # header + 6 weeks + extra income + total
+    assert rows[6] == ["هفته\u200cی ششم", "۲۵,۰۰۰ تومان", "۷,۵۰۰ تومان",
+                       "۱۷,۵۰۰ تومان"], rows[6]
+    assert rows[5][3] == "۰", rows[5]
+    assert rows[7] == ["درآمد چیدن سیب از باغ", "۵۰,۰۰۰ تومان", "۰",
+                       "۵۰,۰۰۰ تومان"], rows[7]
+    assert rows[8] == ["جمع", "۲۰۰,۰۰۰ تومان", "۸۲,۵۰۰ تومان",
+                       "۱۱۷,۵۰۰ تومان"], rows[8]
+
+
 def test_book_html(book):
     result, tmp_path = book
     html_doc = render_book_html(result)
