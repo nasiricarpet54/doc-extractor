@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+jobs/
+tests/samples/*.pdf
+tests/samples/*.docx
+tests/samples/*.epub
+tests/samples/*.html
+tests/samples/*.png
+tests/samples/*.jpg
+tests/samples/fonts/
+.env
+.DS_Store

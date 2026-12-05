@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>استخراج‌کنندهٔ سند — Doc Extractor</title>
+<style>
+  :root { --bg:#f7f5f0; --card:#fff; --ink:#1f2937; --muted:#6b7280;
+          --accent:#0e4d3c; --gold:#c6a15b; --line:#e5e0d8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Vazirmatn",Tahoma,Arial,sans-serif; background:var(--bg); color:var(--ink); }
+  header { background:var(--accent); color:#fff; padding:28px 20px; text-align:center; }
+  header h1 { margin:0 0 6px; font-size:26px; }
+  header p { margin:0; opacity:.85; font-size:14px; }
+  main { max-width:900px; margin:0 auto; padding:24px 16px 60px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:18px; }
+  #drop { border:2px dashed var(--gold); border-radius:14px; padding:36px 20px; text-align:center; cursor:pointer; background:#fffdf7; }
+  #drop.drag { background:#fdf3d8; border-color:var(--accent); }
+  #drop .big { font-size:18px; font-weight:700; }
+  #drop .small { color:var(--muted); font-size:13px; margin-top:8px; line-height:1.9; }
+  #fileInput { display:none; }
+  .btn { display:inline-block; border:0; border-radius:10px; padding:10px 18px; font-size:14px; cursor:pointer;
+         background:var(--accent); color:#fff; margin:4px 4px 4px 0; font-family:inherit; }
+  .btn.gold { background:var(--gold); color:#222; }
+  .btn:disabled { opacity:.5; cursor:default; }
+  #progressWrap { display:none; margin-top:14px; }
+  #bar { height:10px; background:#eee; border-radius:6px; overflow:hidden; }
+  #barFill { height:100%; width:0; background:var(--accent); transition:width .3s; }
+  #status { font-size:13px; color:var(--muted); margin-top:6px; }
+  .stats { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; }
+  .stat { flex:1; min-width:110px; background:#f7f5f0; border-radius:10px; padding:12px; text-align:center; }
+  .stat b { display:block; font-size:22px; color:var(--accent); }
+  .stat span { font-size:12px; color:var(--muted); }
+  .tabs { display:flex; gap:6px; flex-wrap:wrap; margin:10px 0; }
+  .tab { border:1px solid var(--line); background:#fff; border-radius:20px; padding:6px 14px; cursor:pointer; font-family:inherit; font-size:13px; }
+  .tab.active { background:var(--accent); color:#fff; border-color:var(--accent); }
+  #preview { white-space:pre-wrap; word-break:break-word; font-size:14px; line-height:2; max-height:420px; overflow:auto;
+             background:#fbfaf7; border:1px solid var(--line); border-radius:10px; padding:14px; }
+  #preview table { border-collapse:collapse; margin:8px 0; }
+  #preview td, #preview th { border:1px solid #ccc; padding:4px 8px; font-size:13px; }
+  .imgs { display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:10px; }
+  .imgs figure { margin:0; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#fff; }
+  .imgs img { width:100%; display:block; }
+  .imgs figcaption { font-size:11px; color:var(--muted); padding:6px; text-align:center; }
+  .err { color:#b91c1c; font-size:14px; }
+  .muted { color:var(--muted); font-size:13px; line-height:1.9; }
+  code { background:#f0ede6; padding:1px 6px; border-radius:6px; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>استخراج‌کنندهٔ سند</h1>
+  <p>متن کامل، جدول‌ها، نمودارها و تصاویر را دقیقاً عین فایل اصلی استخراج کنید — PDF ،Word ،EPUB ،HTML ،TXT ،Markdown</p>
+</header>
+<main>
+  <div class="card">
+    <div id="drop">
+      <div class="big">فایل را اینجا رها کنید یا کلیک کنید</div>
+      <div class="small">PDF ،DOCX ،EPUB ،HTML ،TXT ،MD — حداکثر ۱۰۰ مگابایت، ۵۰۰ صفحه<br>
+      صفحات اسکن‌شده با OCR فارسی و انگلیسی خوانده می‌شوند. فایل‌ها ۲ ساعت بعد حذف می‌شوند.</div>
+      <input type="file" id="fileInput" accept=".pdf,.docx,.epub,.html,.htm,.txt,.md">
+    </div>
+    <div id="progressWrap">
+      <div id="bar"><div id="barFill"></div></div>
+      <div id="status">در حال آپلود…</div>
+    </div>
+    <div id="error" class="err"></div>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none">
+    <h2 id="fileName" style="margin-top:0"></h2>
+    <div class="stats">
+      <div class="stat"><b id="stPages">0</b><span>صفحه</span></div>
+      <div class="stat"><b id="stWords">0</b><span>کلمه</span></div>
+      <div class="stat"><b id="stImages">0</b><span>تصویر</span></div>
+      <div class="stat"><b id="stTables">0</b><span>جدول</span></div>
+    </div>
+    <div>
+      <button class="btn" id="dlZip">دانلود ZIP کامل</button>
+      <button class="btn gold" id="dlJson">دانلود JSON</button>
+      <button class="btn" id="dlTxt">متن کامل (TXT)</button>
+      <button class="btn gold" id="viewBook">مشاهده به‌صورت صفحهٔ وب</button>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-tab="text">متن</button>
+      <button class="tab" data-tab="tables">جدول‌ها</button>
+      <button class="tab" data-tab="images">تصاویر</button>
+      <button class="tab" data-tab="json">JSON خام</button>
+    </div>
+    <div id="preview"></div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">خروجی‌ها</h3>
+    <p class="muted">
+      <code>extracted.json</code> دادهٔ ساخت‌یافتهٔ کامل (بلوک‌ها، جدول‌ها، تصاویر با مختصات)؛
+      <code>full.txt</code> متن کامل؛ <code>document.md</code> نسخهٔ مارک‌داون؛
+      <code>book.html</code> کل کتاب به‌صورت یک صفحهٔ وب زیبا، صفحه‌به‌صفحه با شمارهٔ واقعی هر صفحه؛
+      <code>tables/*.csv</code> هر جدول یک فایل؛ <code>images/*</code> همهٔ تصاویر.
+      برای استفاده در وب، اپ موبایل و برنامه‌ها، <code>extracted.json</code> منبع اصلی است.
+    </p>
+  </div>
+</main>
+<script>
+const drop = document.getElementById('drop');
+const input = document.getElementById('fileInput');
+const progressWrap = document.getElementById('progressWrap');
+const barFill = document.getElementById('barFill');
+const statusEl = document.getElementById('status');
+const errorEl = document.getElementById('error');
+const resultCard = document.getElementById('resultCard');
+const preview = document.getElementById('preview');
+let jobId = null, result = null, currentTab = 'text';
+
+drop.addEventListener('click', () => input.click());
+['dragover','dragenter'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
+['dragleave','drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
+drop.addEventListener('drop', ev => { const f = ev.dataTransfer.files[0]; if (f) upload(f); });
+input.addEventListener('change', () => { if (input.files[0]) upload(input.files[0]); });
+
+async function upload(file) {
+  errorEl.textContent = ''; resultCard.style.display = 'none';
+  progressWrap.style.display = 'block'; barFill.style.width = '5%';
+  statusEl.textContent = 'در حال آپلود ' + file.name + ' …';
+  const fd = new FormData(); fd.append('file', file);
+  let res;
+  try { res = await fetch('/api/extract', { method: 'POST', body: fd }); }
+  catch (e) { errorEl.textContent = 'خطا در اتصال به سرور.'; progressWrap.style.display = 'none'; return; }
+  if (!res.ok) {
+    const j = await res.json().catch(() => ({}));
+    errorEl.textContent = j.detail || ('خطا: ' + res.status);
+    progressWrap.style.display = 'none'; return;
+  }
+  jobId = (await res.json()).job_id;
+  poll();
+}
+
+async function poll() {
+  while (true) {
+    const res = await fetch('/api/jobs/' + jobId);
+    const j = await res.json();
+    if (j.status === 'error') { errorEl.textContent = 'خطا در استخراج: ' + (j.error || 'نامشخص'); progressWrap.style.display = 'none'; return; }
+    barFill.style.width = Math.round((j.progress || 0) * 100) + '%';
+    statusEl.textContent = j.status === 'done' ? 'تمام شد.' : 'در حال استخراج… ' + Math.round((j.progress || 0) * 100) + '٪';
+    if (j.status === 'done') break;
+    await new Promise(r => setTimeout(r, 1200));
+  }
+  const res = await fetch('/api/jobs/' + jobId + '/result');
+  result = await res.json();
+  showResult();
+}
+
+function showResult() {
+  progressWrap.style.display = 'none';
+  resultCard.style.display = 'block';
+  document.getElementById('fileName').textContent = result.filename;
+  document.getElementById('stPages').textContent = result.stats.pages;
+  document.getElementById('stWords').textContent = result.stats.words.toLocaleString('fa-IR');
+  document.getElementById('stImages').textContent = result.stats.images;
+  document.getElementById('stTables').textContent = result.stats.tables;
+  document.getElementById('dlZip').onclick = () => window.open('/api/jobs/' + jobId + '/download');
+  document.getElementById('dlJson').onclick = () => {
+    const blob = new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = result.filename.replace(/\.[^.]+$/, '') + '-extracted.json'; a.click();
+  };
+  document.getElementById('dlTxt').onclick = () => window.open('/api/jobs/' + jobId + '/download');
+  document.getElementById('viewBook').onclick = () => window.open('/api/jobs/' + jobId + '/book.html', '_blank');
+  renderTab();
+}
+
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  t.classList.add('active'); currentTab = t.dataset.tab; renderTab();
+}));
+
+function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+function renderTab() {
+  if (!result) return;
+  if (currentTab === 'text') {
+    let html = '';
+    for (const p of result.pages) {
+      html += '<b>— صفحهٔ ' + p.page + ' —</b>\n';
+      for (const b of p.blocks) {
+        if (b.type === 'heading') html += '\n' + '#'.repeat(b.level || 1) + ' ' + esc(b.text) + '\n';
+        else if (b.type === 'text') html += esc(b.text) + '\n';
+        else if (b.type === 'table') html += '[جدول: ' + b.rows.length + ' ردیف]\n';
+        else if (b.type === 'image') html += '[تصویر: ' + (b.image_id || b.src || '') + ']\n';
+      }
+    }
+    preview.textContent = ''; preview.innerHTML = html;
+  } else if (currentTab === 'tables') {
+    let html = '';
+    let n = 0;
+    for (const p of result.pages) for (const b of p.blocks) {
+      if (b.type !== 'table') continue;
+      n++;
+      html += '<b>جدول ' + n + ' — صفحهٔ ' + p.page + '</b><table>';
+      b.rows.forEach((r, i) => {
+        html += '<tr>' + r.map(c => i === 0 ? '<th>' + esc(c) + '</th>' : '<td>' + esc(c) + '</td>').join('') + '</tr>';
+      });
+      html += '</table>';
+    }
+    preview.innerHTML = html || 'جدولی پیدا نشد.';
+  } else if (currentTab === 'images') {
+    if (!result.images.length) { preview.textContent = 'تصویری پیدا نشد.'; return; }
+    let html = '<div class="imgs">';
+    for (const im of result.images) {
+      html += '<figure><img src="/api/jobs/' + jobId + '/images/' + im.filename + '" alt="' + im.id + '">'
+            + '<figcaption>' + im.id + ' — صفحهٔ ' + im.page
+            + (im.width ? ' — ' + im.width + '×' + im.height : '') + '</figcaption></figure>';
+    }
+    preview.innerHTML = html + '</div>';
+  } else {
+    preview.textContent = JSON.stringify(result, null, 2);
+  }
+}
+</script>
+</body>
+</html>

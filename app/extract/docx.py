@@ -1,0 +1,110 @@
+"""DOCX extraction with python-docx.
+
+Walks the document body in order (paragraphs and tables interleaved),
+detects headings from paragraph styles, extracts tables as row/cell grids
+and embedded images as files.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from docx import Document
+from docx.document import Document as DocxDocument
+from docx.table import Table
+from docx.text.paragraph import Paragraph
+
+from .common import clean_text, count_words, detect_lang, normalize_text
+
+NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+
+def _iter_body(doc: DocxDocument):
+    body = doc.element.body
+    for child in body.iterchildren():
+        if child.tag.endswith("}p"):
+            yield Paragraph(child, doc)
+        elif child.tag.endswith("}tbl"):
+            yield Table(child, doc)
+
+
+def _heading_level(style_name: str) -> int | None:
+    m = re.match(r"Heading\s*(\d+)", style_name or "", re.IGNORECASE)
+    if m:
+        return max(1, min(6, int(m.group(1))))
+    if (style_name or "").lower() in ("title",):
+        return 1
+    return None
+
+
+def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
+    images_dir = out_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    doc = Document(str(path))
+
+    # embedded images, in document order (blip elements)
+    img_blobs: list[tuple[str, bytes]] = []
+    seen: set[str] = set()
+    for blip in doc.element.body.iter():
+        if not blip.tag.endswith("}blip"):
+            continue
+        rid = blip.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed")
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        try:
+            part = doc.part.related_parts[rid]
+        except KeyError:
+            continue
+        if "image" in (part.content_type or ""):
+            ext = part.content_type.split("/")[-1].replace("jpeg", "jpg")
+            img_blobs.append((ext, part.blob))
+    images: list[dict] = []
+    for i, (ext, blob) in enumerate(img_blobs, 1):
+        name = f"img_{i:03d}.{ext}"
+        (images_dir / name).write_bytes(blob)
+        images.append({"id": f"img_{i:03d}", "filename": name, "page": 1,
+                       "width": None, "height": None,
+                       "format": ext, "original": True, "bytes": len(blob)})
+
+    blocks: list[dict] = []
+    total_words = 0
+    total_tables = 0
+    img_idx = 0
+    for el in _iter_body(doc):
+        if isinstance(el, Paragraph):
+            text = clean_text(normalize_text(el.text))
+            if not text:
+                continue
+            # image anchored in this paragraph?
+            has_img = any(n.tag.endswith("}blip") for n in el._p.iter())
+            level = _heading_level(el.style.name if el.style else "")
+            if level:
+                blocks.append({"type": "heading", "level": level, "text": text,
+                               "lang": detect_lang(text)})
+            else:
+                blocks.append({"type": "text", "text": text, "lang": detect_lang(text)})
+                total_words += count_words(text)
+            if has_img and img_idx < len(images):
+                img_idx += 1
+                im = images[img_idx - 1]
+                blocks.append({"type": "image", "image_id": im["id"]})
+        elif isinstance(el, Table):
+            total_tables += 1
+            rows = []
+            for row in el.rows:
+                rows.append([clean_text(normalize_text(c.text)) for c in row.cells])
+            rows = [r for r in rows if any(c.strip() for c in r)]
+            if rows:
+                blocks.append({"type": "table", "rows": rows})
+                total_words += sum(count_words(c) for r in rows for c in r)
+    if progress_cb:
+        progress_cb(1, 1)
+    return {
+        "filename": path.name, "filetype": "docx",
+        "pages": [{"page": 1, "blocks": blocks}],
+        "images": images,
+        "stats": {"pages": 1, "words": total_words,
+                  "images": len(images), "tables": total_tables},
+    }

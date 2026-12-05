@@ -1,0 +1,233 @@
+"""EPUB / HTML / TXT / MD extraction with ebooklib + BeautifulSoup.
+
+EPUB: chapters in spine order (one page per spine document), text/tables/
+images in document order. HTML: same walk over the body. TXT/MD: plain
+text, with Markdown headings and pipe tables recognised.
+"""
+
+from __future__ import annotations
+
+import base64
+import re
+from pathlib import Path
+
+from bs4 import BeautifulSoup, Tag
+
+from .common import clean_text, count_words, detect_lang, normalize_text
+
+BLOCK_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre",
+              "blockquote", "table", "img", "figcaption"]
+
+
+def _table_rows(table: Tag) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for tr in table.find_all("tr"):
+        cells = [clean_text(normalize_text(c.get_text(" ", strip=True)))
+                 for c in tr.find_all(["td", "th"])]
+        if any(c.strip() for c in cells):
+            rows.append(cells)
+    return rows
+
+
+def _walk_soup(soup: BeautifulSoup, out_dir: Path, img_counter: list[int],
+               images: list[dict], page_no: int) -> tuple[list[dict], int, int]:
+    """Walk block-level elements in document order. Returns blocks, words, tables."""
+    blocks: list[dict] = []
+    words = 0
+    tables = 0
+    body = soup.body or soup
+    # find_all preserves document order; skip elements nested inside tables
+    # or inside another block element (to avoid double counting).
+    for el in body.find_all(BLOCK_TAGS):
+        if el.find_parent(["table", "li", "blockquote", "pre"]):
+            continue
+        if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            text = clean_text(normalize_text(el.get_text(" ", strip=True)))
+            if text:
+                blocks.append({"type": "heading", "level": int(el.name[1]),
+                               "text": text, "lang": detect_lang(text)})
+                words += count_words(text)
+        elif el.name == "table":
+            rows = _table_rows(el)
+            if rows:
+                blocks.append({"type": "table", "rows": rows})
+                tables += 1
+                words += sum(count_words(c) for r in rows for c in r)
+        elif el.name == "img":
+            src = el.get("src", "") or ""
+            alt = el.get("alt", "") or ""
+            if src.startswith("data:image/"):
+                try:
+                    header, data = src.split(",", 1)
+                    ext = header.split("/")[1].split(";")[0].replace("jpeg", "jpg")
+                    img_counter[0] += 1
+                    name = f"img_{img_counter[0]:03d}.{ext}"
+                    (out_dir / "images" / name).write_bytes(base64.b64decode(data))
+                    images.append({"id": f"img_{img_counter[0]:03d}", "filename": name,
+                                   "page": page_no, "width": None, "height": None,
+                                   "format": ext, "original": True,
+                                   "bytes": len(data)})
+                    blk: dict = {"type": "image", "image_id": f"img_{img_counter[0]:03d}"}
+                    if alt:
+                        blk["alt"] = alt
+                    blocks.append(blk)
+                except Exception:
+                    continue
+            else:
+                blk = {"type": "image", "src": src}
+                if alt:
+                    blk["alt"] = alt
+                blocks.append(blk)
+        else:  # p, li, pre, blockquote, figcaption
+            text = clean_text(normalize_text(el.get_text(" ", strip=True)))
+            if text:
+                prefix = "• " if el.name == "li" else ""
+                blocks.append({"type": "text", "text": prefix + text,
+                               "lang": detect_lang(text)})
+                words += count_words(text)
+    return blocks, words, tables
+
+
+def extract_epub(path: Path, out_dir: Path, progress_cb=None) -> dict:
+    from ebooklib import epub as epub_lib
+    from ebooklib import ITEM_DOCUMENT, ITEM_IMAGE
+
+    images_dir = out_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    book = epub_lib.read_epub(str(path))
+
+    # save all embedded images first, keyed by their href basename
+    img_by_name: dict[str, dict] = {}
+    img_counter = [0]
+    images: list[dict] = []
+    for item in book.get_items_of_type(ITEM_IMAGE):
+        img_counter[0] += 1
+        name = item.get_name().split("/")[-1]
+        ext = Path(name).suffix.lstrip(".") or "bin"
+        fname = f"img_{img_counter[0]:03d}.{ext}"
+        (images_dir / fname).write_bytes(item.get_content())
+        rec = {"id": f"img_{img_counter[0]:03d}", "filename": fname,
+               "page": 1, "width": None, "height": None,
+               "format": ext, "original": True,
+               "bytes": len(item.get_content())}
+        images.append(rec)
+        img_by_name[name] = rec
+
+    pages: list[dict] = []
+    total_words = 0
+    total_tables = 0
+    spine_ids = [sid for sid, _ in book.spine]
+    page_no = 0
+    for sid in spine_ids:
+        item = book.get_item_with_id(sid)
+        if item is None or item.get_type() != ITEM_DOCUMENT:
+            continue
+        # skip the navigation document (not a chapter)
+        if sid == "nav" or item.get_name().endswith("nav.xhtml"):
+            continue
+        page_no += 1
+        idx = page_no
+        soup = BeautifulSoup(item.get_content(), "lxml")
+        blocks, words, tables = _walk_soup(soup, out_dir, img_counter, images, idx)
+        # resolve <img src> that point at embedded files
+        for b in blocks:
+            if b["type"] == "image" and "src" in b:
+                base = b["src"].split("/")[-1].split("#")[0]
+                if base in img_by_name:
+                    rec = img_by_name[base]
+                    rec["page"] = idx
+                    b["image_id"] = rec["id"]
+                    del b["src"]
+        total_words += words
+        total_tables += tables
+        pages.append({"page": idx, "blocks": blocks})
+        if progress_cb:
+            progress_cb(idx, max(1, len(spine_ids)))
+    if not pages:
+        pages = [{"page": 1, "blocks": []}]
+    return {
+        "filename": path.name, "filetype": "epub", "pages": pages,
+        "images": images,
+        "stats": {"pages": len(pages), "words": total_words,
+                  "images": len(images), "tables": total_tables},
+    }
+
+
+def extract_html(path: Path, out_dir: Path, progress_cb=None) -> dict:
+    images_dir = out_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    soup = BeautifulSoup(path.read_text(encoding="utf-8", errors="replace"), "lxml")
+    images: list[dict] = []
+    blocks, words, tables = _walk_soup(soup, out_dir, [0], images, 1)
+    if progress_cb:
+        progress_cb(1, 1)
+    return {
+        "filename": path.name, "filetype": "html",
+        "pages": [{"page": 1, "blocks": blocks}],
+        "images": images,
+        "stats": {"pages": 1, "words": words,
+                  "images": len(images), "tables": tables},
+    }
+
+
+def extract_text(path: Path, out_dir: Path, progress_cb=None) -> dict:
+    raw = normalize_text(path.read_text(encoding="utf-8", errors="replace"))
+    blocks: list[dict] = []
+    words = 0
+    tables = 0
+    is_md = path.suffix.lower() == ".md"
+    lines = raw.splitlines()
+    i = 0
+    buf: list[str] = []
+
+    def flush():
+        nonlocal words
+        text = clean_text("\n".join(buf))
+        buf.clear()
+        if text:
+            blocks.append({"type": "text", "text": text, "lang": detect_lang(text)})
+            words += count_words(text)
+
+    while i < len(lines):
+        line = lines[i]
+        if is_md:
+            m = re.match(r"^(#{1,6})\s+(.*)", line)
+            if m:
+                flush()
+                text = clean_text(m.group(2))
+                blocks.append({"type": "heading", "level": len(m.group(1)),
+                               "text": text, "lang": detect_lang(text)})
+                words += count_words(text)
+                i += 1
+                continue
+            if line.strip().startswith("|") and i + 1 < len(lines) and re.match(
+                    r"^\s*\|?[\s:|-]+\|?\s*$", lines[i + 1]):
+                flush()
+                rows = []
+                j = i
+                while j < len(lines) and lines[j].strip().startswith("|"):
+                    rows.append([clean_text(c) for c in
+                                 lines[j].strip().strip("|").split("|")])
+                    j += 1
+                rows = [r for r in rows if any(c.strip() for c in r)]
+                if len(rows) >= 2:
+                    rows = rows[:1] + rows[2:]  # drop separator row
+                    blocks.append({"type": "table", "rows": rows})
+                    tables += 1
+                    words += sum(count_words(c) for r in rows for c in r)
+                i = j
+                continue
+        if not line.strip():
+            flush()
+        else:
+            buf.append(line)
+        i += 1
+    flush()
+    if progress_cb:
+        progress_cb(1, 1)
+    return {
+        "filename": path.name, "filetype": path.suffix.lstrip(".").lower(),
+        "pages": [{"page": 1, "blocks": blocks}],
+        "images": [],
+        "stats": {"pages": 1, "words": words, "images": 0, "tables": tables},
+    }
