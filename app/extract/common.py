@@ -16,7 +16,21 @@ Block:
    "src": str,                  # image only, external URL when not extracted
    "bbox": [x0, y0, x1, y1],    # PDF points, when known
    "lang": "fa"|"en"|"mixed",   # when known
-   "ocr": true}                # OCR'd blocks only
+   "ocr": true,                 # OCR'd blocks only
+   "style": Style,              # text / heading blocks
+   "lines": [Line]}             # text blocks only, when lines vary in style
+                                 # (then it holds ALL lines of the block)
+
+Style (per block; per line when it varies):
+  {"font_size": float|None,     # pt
+   "bold": bool, "italic": bool,
+   "color": "#rrggbb"|None,
+   "align": "right"|"left"|"center"|"justify",
+   "line_height": float|None,   # multiple of font size
+   "space_before": float,       # pt
+   "space_after": float}        # pt
+Line: {"text": str, "bbox": [x0, y0, x1, y1],
+       "style": {"font_size", "bold", "italic", "color", "align"}}
 
 Pagination is strict: every block lives under exactly one page, pages are in
 order, nothing is merged across pages — the data must be able to rebuild the
@@ -197,3 +211,83 @@ def normalize_text(text: str) -> str:
     """Light normalization for already-logical text (DOCX/EPUB/HTML/OCR):
     NFKC + tatweel strip + Yeh/Kaf mapping. Never reverses order."""
     return normalize_persian_text(text, fix_visual=False)
+
+
+# ---------------------------------------------------------------- styles
+
+ALIGNMENTS = ("right", "left", "center", "justify")
+
+
+def make_style(font_size=None, bold=False, italic=False, color=None,
+               align="left", line_height=None, space_before=0.0,
+               space_after=0.0) -> dict:
+    """Build a Style dict (see the schema above)."""
+    return {
+        "font_size": (round(float(font_size), 1) if font_size else None),
+        "bold": bool(bold),
+        "italic": bool(italic),
+        "color": color,
+        "align": align if align in ALIGNMENTS else "left",
+        "line_height": (round(float(line_height), 2) if line_height else None),
+        "space_before": round(float(space_before or 0), 1),
+        "space_after": round(float(space_after or 0), 1),
+    }
+
+
+def rgb_int_to_hex(color) -> str | None:
+    """PyMuPDF span color (sRGB int) -> '#rrggbb'; None for black/absent."""
+    if color is None:
+        return None
+    try:
+        c = int(color)
+    except (TypeError, ValueError):
+        return None
+    if c == 0:
+        return None  # black is the default; omit it
+    return f"#{c & 0xFFFFFF:06x}"
+
+
+def detect_align(x0: float, x1: float, col_x0: float, col_x1: float,
+                 tol: float | None = None) -> str:
+    """Detect one line's alignment from its bbox against the text column.
+
+    - spans the full column width -> "justify"
+    - symmetric margins -> "center"
+    - hugs the right edge -> "right" (the RTL default), left edge -> "left"
+    - otherwise the nearer edge wins.
+    """
+    col_w = max(1.0, col_x1 - col_x0)
+    if tol is None:
+        tol = max(6.0, 0.05 * col_w)
+    w = x1 - x0
+    left_gap = x0 - col_x0
+    right_gap = col_x1 - x1
+    if w >= col_w - tol:
+        return "justify"
+    if abs(left_gap - right_gap) <= tol and left_gap > tol:
+        return "center"
+    if right_gap <= tol:
+        return "right"
+    if left_gap <= tol:
+        return "left"
+    return "right" if right_gap < left_gap else "left"
+
+
+def paragraph_align(line_aligns: list[str]) -> str:
+    """Paragraph alignment from its lines' alignments.
+
+    A multi-line paragraph whose lines (except the last, which is usually
+    short) all span the full column is justified. Otherwise the most
+    common line alignment wins (ties -> the first line's).
+    """
+    if not line_aligns:
+        return "left"
+    if len(line_aligns) == 1:
+        return line_aligns[0]
+    if all(a == "justify" for a in line_aligns[:-1]):
+        return "justify"
+    counts: dict[str, int] = {}
+    for a in line_aligns:
+        counts[a] = counts.get(a, 0) + 1
+    best = max(counts, key=lambda a: (counts[a], -line_aligns.index(a)))
+    return best

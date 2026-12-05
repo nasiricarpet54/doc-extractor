@@ -92,6 +92,30 @@ def test_book_extraction(book, capsys):
     referenced = {b["image_id"] for p in result["pages"] for b in p["blocks"]
                   if b.get("type") == "image" and b.get("image_id")}
     assert referenced == {im["id"] for im in result["images"]}
+    # style fidelity: every text/heading block carries a complete style
+    style_keys = {"font_size", "bold", "italic", "color", "align",
+                  "line_height", "space_before", "space_after"}
+    text_blocks = [b for p in result["pages"] for b in p["blocks"]
+                   if b.get("type") in ("text", "heading")]
+    assert text_blocks
+    for b in text_blocks:
+        assert set(b.get("style", {})) == style_keys, b
+        assert b["style"]["align"] in ("right", "left", "center", "justify")
+    # known centered heading on the title page
+    title_headings = [b for b in result["pages"][0]["blocks"]
+                      if b.get("type") == "heading"]
+    assert title_headings, "no headings on page 1"
+    assert any(b["text"] == "مطالعات" and b["style"]["align"] == "center"
+               for b in title_headings), title_headings
+    # body paragraphs are justified (InDesign layout) — e.g. page 5
+    page5_text = [b for b in result["pages"][4]["blocks"]
+                  if b.get("type") == "text"]
+    assert page5_text
+    assert any(b["style"]["align"] == "justify" for b in page5_text), \
+        [b["style"]["align"] for b in page5_text]
+    aligns = {b["style"]["align"] for b in text_blocks}
+    print("book aligns:", sorted(aligns))
+    assert {"right", "center", "justify"} <= aligns, aligns
 
 
 def test_book_html(book):
@@ -100,6 +124,10 @@ def test_book_html(book):
     assert html_doc.count('<section class="page"') == 120
     assert "صفحهٔ 1" in html_doc and "صفحهٔ 120" in html_doc
     assert "مطالعات" in html_doc
+    # the book's styles are applied: centered title headings, justified body
+    assert "text-align:center" in html_doc
+    assert "text-align:justify" in html_doc
+    assert "text-align:right" in html_doc
     # every referenced image file exists under images/
     refs = set(re.findall(r'src="images/([^"]+)"', html_doc))
     assert refs, "no image refs in book.html"

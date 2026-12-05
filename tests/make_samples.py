@@ -115,6 +115,95 @@ def wrap_visual_lines(text: str, font_name: str, size: int, max_width: float) ->
     return lines
 
 
+STYLE_PARA = ("این متن برای آزمون تشخیص تراز نوشته شده است. هر خط این بند باید تمام عرض "
+               "ستون را پر کند تا به عنوان متن هم‌تراز شناخته شود. خط آخر بند معمولا کوتاه‌تر "
+               "است و در سمت راست صفحه قرار می‌گیرد و هم‌تراز محسوب نمی‌شود. اگر خطی تمام عرض "
+               "ستون را بپوشاند و خط‌های پیش از آن هم همین‌طور باشند، بند هم‌تراز است.")
+
+
+def draw_justified_rtl(c, text, font_name, size, x_right, y, col_width, leading=22):
+    """Draw a Persian paragraph justified to the full column width.
+
+    Lines are built from the logical words and stretched with extra spaces
+    so each line except the last spans [x_right - col_width, x_right].
+    (The extractor collapses the extra spaces back to single spaces.)
+    """
+    from reportlab.pdfbase import pdfmetrics
+    words = text.split(" ")
+    space_w = pdfmetrics.stringWidth(" ", font_name, size)
+    lines = []
+    cur, cur_w = [], 0.0
+    for w in words:
+        ww = pdfmetrics.stringWidth(visual(w), font_name, size)
+        add = ww if not cur else ww + space_w
+        if cur and cur_w + add > col_width:
+            lines.append(cur)
+            cur, cur_w = [w], ww
+        else:
+            cur.append(w)
+            cur_w += add
+    if cur:
+        lines.append(cur)
+    for i, line_words in enumerate(lines):
+        widths = [pdfmetrics.stringWidth(visual(w), font_name, size)
+                  for w in line_words]
+        n = len(line_words)
+        if i < len(lines) - 1 and n > 1:
+            line_w = sum(widths) + (n - 1) * space_w
+            extra_spaces = max(0, round((col_width - line_w) / space_w))
+            base, rem = divmod(extra_spaces, n - 1)
+            parts = []
+            for j, w in enumerate(line_words):
+                parts.append(w)
+                if j < n - 1:
+                    parts.append(" " * (1 + base + (1 if j < rem else 0)))
+            line_text = "".join(parts)
+        else:
+            line_text = " ".join(line_words)
+        c.drawRightString(x_right, y, visual(line_text))
+        y -= leading
+    return y
+
+
+def make_style_pdf(font_path: Path) -> None:
+    """One left, one centered, one right and one justified line, plus a
+    bold line and a colored line — for the style-fidelity tests."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    pdfmetrics.registerFont(TTFont("Vazir", str(font_path)))
+    W, H = A4
+    out = SAMPLES / "sample_style.pdf"
+    c = canvas.Canvas(str(out), pagesize=A4)
+    # left-aligned English, 12pt
+    c.setFont("Helvetica", 12)
+    c.drawString(50, H - 70, "Left aligned line")
+    # centered English, 14pt (below the heading threshold of 12*1.3).
+    # Lines are 40pt apart so they stay separate blocks (the grouping
+    # threshold is ~0.9 * font size).
+    c.setFont("Helvetica", 14)
+    c.drawCentredString(W / 2, H - 110, "Centered line")
+    # right-aligned Persian, 12pt
+    c.setFont("Vazir", 12)
+    c.drawRightString(W - 50, H - 150, visual("خط راست‌چین"))
+    # bold English, 12pt
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, H - 190, "Bold line sample")
+    # red English, 12pt
+    c.setFillColorRGB(0.8, 0.1, 0.1)
+    c.setFont("Helvetica", 12)
+    c.drawString(50, H - 230, "Colored line sample")
+    c.setFillColorRGB(0, 0, 0)
+    # justified Persian paragraph, 12pt, full column [50, W-50]
+    c.setFont("Vazir", 12)
+    draw_justified_rtl(c, STYLE_PARA, "Vazir", 12, W - 50, H - 290, W - 100)
+    c.showPage()
+    c.save()
+    print("wrote", out)
+
+
 def make_fa_pdf(font_path: Path, chart_jpeg: bytes) -> None:
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfbase import pdfmetrics
@@ -297,6 +386,7 @@ if __name__ == "__main__":
     font = get_font()
     chart = make_chart_jpeg()
     make_fa_pdf(font, chart)
+    make_style_pdf(font)
     make_scanned_pdf(font)
     make_en_pdf()
     make_docx(chart)

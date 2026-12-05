@@ -14,6 +14,10 @@
 | EPUB | فصل‌ها به ترتیب spine، متن، جدول، تصویر |
 | HTML | متن به ترتیب سند، جدول، تصویر (base64 هم استخراج می‌شود) |
 | TXT / Markdown | متن، تیترها و جدول‌های Markdown |
+| **لینک فایل** (`/api/extract-url`) | لینک مستقیم همان فایل‌ها، یا لینک یک صفحهٔ وب (به‌عنوان HTML) — با همان خروجی‌ها |
+
+- **حفظ سبک و تراز متن:** هر بلوک متن/تیتر یک شیء `style` دارد — اندازهٔ قلم، پررنگ/ایتالیک، رنگ متن، تراز (راست/چپ/وسط/هم‌تراز)، ارتفاع خط و فاصلهٔ قبل/بعد پاراگراف؛ در PDF تراز از هندسهٔ خط نسبت به ستون متن تشخیص داده می‌شود (چسبیدن به لبهٔ راست = راست، حاشیه‌های متقارن = وسط، پرکردن تمام عرض ستون = هم‌تراز) و در DOCX/EPUB/HTML تراز و استایل‌های خودِ منبع حفظ می‌شوند. اگر خط‌های یک بند سبک متفاوتی داشته باشند، بلوک فهرست `lines` با سبک هر خط را هم دارد. **`book.html` این سبک‌ها را اعمال می‌کند** (تراز، اندازهٔ قلم، وزن، رنگ و فاصله‌ها) تا هر صفحهٔ وب آینهٔ صفحهٔ کتاب باشد.
+- **استخراج از لینک:** در صفحهٔ اصلی فیلد لینک هست، یا مستقیم `POST /api/extract-url` با JSON `{"url": "..."}` — همان `{job_id}` و همان خروجی‌ها (JSON، ZIP، book.html). فقط `http/https` و پورت‌های ۸۰ و ۴۴۳، حداکثر ۵ هدایت، مهلت ۶۰ ثانیه و ۱۰۰ مگابایت. به‌خاطر عمومی‌بودن سرویس، آدرس‌های داخلی/خصوصی (مثل `127.0.0.1` و شبکه‌های محلی) مسدود می‌شوند و نوع فایل باید از پسوند یا `Content-Type` یکی از انواع پشتیبانی‌شده باشد.
 
 - **همهٔ زبان‌ها** پشتیبانی می‌شوند؛ فارسی دقیق (متن، جدول و OCR فارسی با Tesseract `fas+eng`).
 - **صفحه‌بندی دقیق:** خروجی کاملاً صفحه‌به‌صفحه است — هر بلوک شمارهٔ صفحهٔ خودش را دارد و هیچ‌چیز بین صفحه‌ها ادغام نمی‌شود؛ داده برای بازسازی کتاب کافی است.
@@ -47,6 +51,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | متد | مسیر | توضیح |
 |---|---|---|
 | POST | `/api/extract` | آپلود فایل (multipart `file`) ← `{job_id}` |
+| POST | `/api/extract-url` | لینک فایل (JSON `{"url": "..."}`) ← `{job_id}` — همان خروجی‌ها و همان جریان کار |
 | GET | `/api/jobs/{id}` | وضعیت و پیشرفت `{status, progress}` |
 | GET | `/api/jobs/{id}/result` | JSON کامل استخراج |
 | GET | `/api/jobs/{id}/book.html` | کل کتاب به‌صورت صفحهٔ وب (صفحه‌به‌صفحه، با تصاویر و جدول‌ها) |
@@ -60,7 +65,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
   "filename": "book.pdf", "filetype": "pdf",
   "pages": [{"page": 1, "blocks": [
     {"type": "heading", "level": 1, "text": "..."},
-    {"type": "text", "text": "...", "bbox": [x0, y0, x1, y1], "lang": "fa"},
+    {"type": "text", "text": "...", "bbox": [x0, y0, x1, y1], "lang": "fa",
+     "style": {"font_size": 12.0, "bold": false, "italic": false, "color": null,
+               "align": "justify", "line_height": 1.8, "space_before": 6.0, "space_after": 6.0}},
     {"type": "table", "rows": [["a", "b"], ["1", "2"]]},
     {"type": "image", "image_id": "img_001", "bbox": [...], "width": 800, "height": 600}
   ]}],
@@ -74,6 +81,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 هر صفحهٔ کتاب یک بخش جداگانه با نشان شمارهٔ صفحه، متن‌ها به ترتیب خواندن،
 تصاویر سر جایشان و جدول‌ها به‌صورت جدول واقعی HTML؛ با فونت وزیرمتن،
 دکمه‌های صفحهٔ قبل/بعد، پرش به صفحهٔ N و فهرست ساخته‌شده از تیترها.
+**سبک هر بلوک هم اعمال می‌شود** — تراز، اندازهٔ قلم (مقیاس‌شده)، پررنگ/ایتالیک،
+رنگ و فاصله‌ها — تا صفحهٔ وب تا جای ممکن شبیه صفحهٔ اصلی کتاب باشد.
 
 ## دیپلوی روی Railway (رایگان)
 
@@ -104,10 +113,18 @@ A web app that extracts the **complete, faithful** content of documents — no
 summarizing, no rewriting — for reuse in websites, mobile apps and programs.
 
 - **Inputs:** PDF (text + scanned, OCR'd with Tesseract `fas+eng` at 300 DPI),
-  DOCX, EPUB, HTML, TXT, Markdown. Persian (Farsi) is a first-class citizen.
+  DOCX, EPUB, HTML, TXT, Markdown — or a **link** to one of those
+  (`POST /api/extract-url`, `{"url": "..."}`, same outputs; http/https only,
+  ports 80/443, max 5 redirects, 60 s / 100 MB; private/loopback addresses
+  are blocked as an SSRF guard). Persian (Farsi) is a first-class citizen.
 - **Outputs:** full text with bounding boxes, headings, tables (also as CSV),
   all images, vector charts rendered to images — as `extracted.json` plus
-  `full.txt`, `document.md` and a ZIP bundle.
+  `full.txt`, `document.md` and a ZIP bundle. Every text block also carries a
+  `style` object (font size, bold/italic, color, alignment right/left/center/
+  justify, line height, space before/after); PDF alignment is detected from
+  line geometry against the text column, DOCX/EPUB/HTML keep the source's
+  native styles, and `book.html` applies them so each rendered page mirrors
+  the original.
 - **Limits (v1):** 100 MB upload, 500 pages/file. Jobs auto-delete after 2 h.
   No DB, no auth (public demo). Legacy binary `.doc` is out of scope — convert
   to `.docx` first.

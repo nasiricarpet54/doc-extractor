@@ -21,15 +21,56 @@ def _esc(s: str) -> str:
     return html.escape(s or "")
 
 
+def _style_css(style: dict, block: bool = True) -> str:
+    """Inline CSS from a Style dict (PDF points -> px at 96/72)."""
+    if not style:
+        return ""
+    parts: list[str] = []
+    if style.get("align"):
+        parts.append(f"text-align:{style['align']}")
+    fs = style.get("font_size")
+    if fs:
+        px = max(11, min(44, round(fs * 4 / 3)))
+        parts.append(f"font-size:{px}px")
+    if style.get("bold"):
+        parts.append("font-weight:700")
+    if style.get("italic"):
+        parts.append("font-style:italic")
+    if style.get("color"):
+        parts.append(f"color:{style['color']}")
+    if style.get("line_height"):
+        parts.append(f"line-height:{style['line_height']}")
+    if block:
+        sb = style.get("space_before") or 0
+        sa = style.get("space_after") or 0
+        if sb:
+            parts.append(f"margin-top:{max(0, min(60, round(sb * 4 / 3)))}px")
+        if sa:
+            parts.append(f"margin-bottom:{max(0, min(60, round(sa * 4 / 3)))}px")
+    return "; ".join(parts)
+
+
 def _block_html(b: dict, page_no: int, img_by_id: dict) -> str:
     t = b.get("type")
+    style = b.get("style") or {}
+    css = _style_css(style)
+    attr = f' style="{css}"' if css else ""
     if t == "heading":
         level = max(1, min(3, int(b.get("level") or 1)))
-        return f"<h{level}>{_esc(b.get('text', ''))}</h{level}>"
+        return f"<h{level}{attr}>{_esc(b.get('text', ''))}</h{level}>"
     if t == "text":
-        text = _esc(b.get("text", "")).replace("\n", "<br>")
         ocr = " <span class=\"ocr-badge\">OCR</span>" if b.get("ocr") else ""
-        return f"<p>{text}{ocr}</p>"
+        lines = b.get("lines")
+        if lines:
+            # per-line styles: each line is its own visual line, mirroring
+            # the original alignment / size / weight / color line by line.
+            spans = "".join(
+                f"<span class=\"line\" style=\"{_style_css(ln.get('style') or {}, block=False)}\">"
+                f"{_esc(ln.get('text', ''))}</span>"
+                for ln in lines)
+            return f"<div class=\"para\"{attr}>{spans}{ocr}</div>"
+        text = _esc(b.get("text", "")).replace("\n", "<br>")
+        return f"<p{attr}>{text}{ocr}</p>"
     if t == "table":
         rows = b.get("rows") or []
         if not rows:
@@ -108,6 +149,8 @@ def render_book_html(result: dict) -> str:
                 font-weight:700; border-radius:20px; padding:3px 14px; margin-bottom:14px; }}
   h1 {{ font-size:24px; color:var(--accent); }} h2 {{ font-size:20px; }} h3 {{ font-size:17px; }}
   p {{ font-size:16px; margin:10px 0; text-align:justify; }}
+  .para {{ margin:10px 0; }}
+  .para .line {{ display:block; }}
   figure {{ margin:20px 0; text-align:center; }}
   figure img {{ max-width:100%; border-radius:10px; border:1px solid var(--line); }}
   figcaption {{ font-size:12px; color:var(--muted); margin-top:6px; }}

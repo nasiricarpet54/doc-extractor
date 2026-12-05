@@ -25,8 +25,10 @@ from pathlib import Path
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from app.extract import SUPPORTED, extract_file
+from app.fetch_url import UrlFetchError, fetch_url_to_file
 from app.render_book import write_book_html
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -133,12 +135,33 @@ def _run_extraction(job_id: str, filename: str, input_path: Path):
         _set(job_id, status="processing", progress=0.0)
         out_dir = _job_dir(job_id)
         result = extract_file(input_path, out_dir, _progress(job_id))
+        # extractors name the result after the saved input file ("input.pdf");
+        # show the real file name instead.
+        result["filename"] = filename
         _write_outputs(job_id, result)
         _set(job_id, status="done", progress=1.0, result=result)
     except Exception as exc:  # noqa: BLE001
         _set(job_id, status="error", error=str(exc))
 
 
+def _start_job(filename: str, input_path: Path,
+               background_tasks: BackgroundTasks) -> str:
+    """Create a job for an already-saved input file and start extraction.
+
+    The job id is the input file's parent directory name, so the caller
+    creates the job dir first and saves the input inside it.
+    """
+    job_id = input_path.parent.name
+    with jobs_lock:
+        jobs[job_id] = {"job_id": job_id, "filename": filename,
+                        "status": "queued", "progress": 0.0,
+                        "created_at": time.time()}
+    background_tasks.add_task(_run_extraction, job_id, filename, input_path)
+    return job_id
+
+
+class UrlRequest(BaseModel):
+    url: str
 
 
 @app.post("/api/extract")
@@ -156,11 +179,34 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
     d.mkdir(parents=True, exist_ok=True)
     input_path = d / ("input" + ext)
     input_path.write_bytes(data)
-    with jobs_lock:
-        jobs[job_id] = {"job_id": job_id, "filename": file.filename,
-                        "status": "queued", "progress": 0.0,
-                        "created_at": time.time()}
-    background_tasks.add_task(_run_extraction, job_id, file.filename, input_path)
+    _start_job(file.filename, input_path, background_tasks)
+    return {"job_id": job_id}
+
+
+@app.post("/api/extract-url")
+async def extract_url_endpoint(payload: UrlRequest,
+                               background_tasks: BackgroundTasks):
+    """Extract a document from a link (same pipeline and job flow as upload).
+
+    The download runs in a worker thread so the event loop stays free.
+    """
+    job_id = uuid.uuid4().hex[:12]
+    d = _job_dir(job_id)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        downloaded, filename = await asyncio.to_thread(
+            fetch_url_to_file, payload.url, d)
+    except UrlFetchError as exc:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, str(exc)) from None
+    ext = Path(filename).suffix.lower()
+    if ext not in SUPPORTED:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, "نوع فایل این لینک پشتیبانی نمی‌شود — فقط این‌ها: "
+                                 "PDF ،DOCX ،EPUB ،HTML ،TXT ،MD.")
+    input_path = d / ("input" + ext)
+    downloaded.replace(input_path)
+    _start_job(filename, input_path, background_tasks)
     return {"job_id": job_id}
 
 

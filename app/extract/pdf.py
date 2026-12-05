@@ -33,8 +33,9 @@ from pathlib import Path
 
 import pymupdf
 
-from .common import (ARABIC_LETTER, clean_text, count_words, detect_lang,
-                     normalize_persian_text, normalize_text,
+from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
+                     detect_lang, make_style, normalize_persian_text,
+                     normalize_text, paragraph_align, rgb_int_to_hex,
                      visual_line_to_logical)
 
 OCR_MIN_CHARS = 20
@@ -111,9 +112,21 @@ def _ocr_page(page: pymupdf.Page) -> list[dict]:
         if not text:
             continue
         blocks.append({
-            "type": "text", "text": text, "bbox": [round(v, 1) for v in (x0, y0, x1, y1)],
+            "type": "text", "text": text,
+            "bbox": [round(v, 1) for v in (x0, y0, x1, y1)],
             "lang": detect_lang(text), "ocr": True,
         })
+    if blocks:
+        # alignment from geometry, like text lines; font size is estimated
+        # from the line height (no font info survives OCR).
+        col_x0 = min(b["bbox"][0] for b in blocks)
+        col_x1 = max(b["bbox"][2] for b in blocks)
+        for b in blocks:
+            bb = b["bbox"]
+            est_size = round((bb[3] - bb[1]) / 1.2, 1)
+            b["style"] = make_style(
+                font_size=est_size if est_size > 0 else None,
+                align=detect_align(bb[0], bb[2], col_x0, col_x1))
     return blocks
 
 
@@ -219,7 +232,9 @@ def _cell_text_from_chars(char_lines: list[list[dict]],
     return "\n".join(t for _cy, t in fragments)
 
 
-def _lines_of_page(page: pymupdf.Page) -> tuple[list[dict], float, list[list[dict]]]:
+def _lines_of_page(page: pymupdf.Page,
+                   table_bboxes: list[list[float]] | None = None
+                   ) -> tuple[list[dict], float, list[list[dict]]]:
     """Rebuild lines from raw characters, ordered by position.
 
     PyMuPDF's span text order is unreliable for Persian (trailing periods
@@ -229,6 +244,10 @@ def _lines_of_page(page: pymupdf.Page) -> tuple[list[dict], float, list[list[dic
     This works for both storage orders: naive visual-order PDFs and
     proper logical-order PDFs (InDesign/Word), because glyph positions on
     the page are always correct.
+
+    Each line also carries its run style (size, bold, italic, color) from
+    the rawdict spans, and its alignment detected from the line bbox
+    against the page's text column (table lines excluded from the column).
     """
     d = page.get_text("rawdict")
     sizes: list[float] = []
@@ -241,8 +260,19 @@ def _lines_of_page(page: pymupdf.Page) -> tuple[list[dict], float, list[list[dic
             # (x0, x1, char, size) in content order
             chars: list[tuple[float, float, str, float]] = []
             line_chars: list[dict] = []
+            line_bold = False
+            line_italic = False
+            line_colors: list[int] = []
             for span in line.get("spans", []):
                 size = span.get("size", 0) or 0
+                flags = span.get("flags", 0) or 0
+                if flags & 16:
+                    line_bold = True
+                if flags & 2:
+                    line_italic = True
+                color = span.get("color")
+                if isinstance(color, int):
+                    line_colors.append(color)
                 for ch in span.get("chars", []):
                     c = ch.get("c", "")
                     if c:
@@ -259,8 +289,26 @@ def _lines_of_page(page: pymupdf.Page) -> tuple[list[dict], float, list[list[dic
                 continue
             x0, y0, x1, y1 = line.get("bbox", [0, 0, 0, 0])
             size = max(c[3] for c in chars)
-            lines.append({"text": text, "size": size,
+            color = None
+            if line_colors:
+                # most common span color on the line
+                color = rgb_int_to_hex(max(set(line_colors),
+                                           key=line_colors.count))
+            lines.append({"text": text, "size": size, "bold": line_bold,
+                          "italic": line_italic, "color": color,
                           "bbox": [x0, y0, x1, y1]})
+    # text column from lines outside tables; alignment per line vs the column
+    col_lines = [ln for ln in lines
+                 if not (table_bboxes and _inside_table(ln["bbox"], table_bboxes))]
+    if col_lines:
+        col_x0 = min(ln["bbox"][0] for ln in col_lines)
+        col_x1 = max(ln["bbox"][2] for ln in col_lines)
+        for ln in lines:
+            ln["align"] = detect_align(ln["bbox"][0], ln["bbox"][2],
+                                       col_x0, col_x1)
+    else:
+        for ln in lines:
+            ln["align"] = "left"
     return lines, _median(sizes), char_lines
 
 
@@ -282,8 +330,21 @@ def _bboxes_overlap(a: list[float], b: list[float]) -> bool:
     return inter > 0.5 * min(area_a, area_b)
 
 
+def _line_style(ln: dict) -> dict:
+    """The per-line style subset stored in block['lines'] entries."""
+    return {"font_size": round(ln["size"], 1), "bold": bool(ln.get("bold")),
+            "italic": bool(ln.get("italic")), "color": ln.get("color"),
+            "align": ln.get("align", "left")}
+
+
 def _group_lines(lines: list[dict], body_size: float) -> list[dict]:
-    """Group sorted lines into paragraph blocks; infer headings by size."""
+    """Group sorted lines into paragraph blocks; infer headings by size.
+
+    Each block carries a ``style`` object (font size / bold / italic /
+    color / alignment / line height / spacing). When a line's style differs
+    from its block's, the block also carries a ``lines`` list with the
+    per-line styles, so the rendering can mirror the original line by line.
+    """
     heading_sizes = sorted({ln["size"] for ln in lines if ln["size"] >= body_size * 1.3},
                            reverse=True)
     level_of = {sz: i + 1 for i, sz in enumerate(heading_sizes)}
@@ -294,7 +355,8 @@ def _group_lines(lines: list[dict], body_size: float) -> list[dict]:
         if ln["size"] in level_of:
             blocks.append({"type": "heading", "level": level_of[ln["size"]],
                            "text": ln["text"], "bbox": ln["bbox"],
-                           "lang": detect_lang(ln["text"])})
+                           "lang": detect_lang(ln["text"]),
+                           "_lines": [ln]})
             continue
         if blocks and blocks[-1]["type"] == "text":
             prev = blocks[-1]
@@ -305,9 +367,48 @@ def _group_lines(lines: list[dict], body_size: float) -> list[dict]:
                                 min(prev["bbox"][1], ln["bbox"][1]),
                                 max(prev["bbox"][2], ln["bbox"][2]),
                                 max(prev["bbox"][3], ln["bbox"][3])]
+                prev["_lines"].append(ln)
                 continue
         blocks.append({"type": "text", "text": ln["text"], "bbox": ln["bbox"],
-                       "lang": detect_lang(ln["text"])})
+                       "lang": detect_lang(ln["text"]), "_lines": [ln]})
+
+    for b in blocks:
+        blines = b.pop("_lines")
+        # block style: dominant size, any bold/italic, dominant color,
+        # paragraph alignment from the line alignments.
+        sizes = [ln["size"] for ln in blines]
+        font_size = max(set(sizes), key=sizes.count)
+        colors = [ln.get("color") for ln in blines if ln.get("color")]
+        color = max(set(colors), key=colors.count) if colors else None
+        align = paragraph_align([ln.get("align", "left") for ln in blines])
+        line_height = None
+        if len(blines) > 1:
+            gaps = []
+            for a, c in zip(blines, blines[1:]):
+                g = (c["bbox"][1] - a["bbox"][1]) / max(1.0, a["size"])
+                if 0.8 <= g <= 3.0:
+                    gaps.append(g)
+            if gaps:
+                line_height = round(_median(gaps), 2)
+        b["style"] = make_style(
+            font_size=font_size, bold=any(ln.get("bold") for ln in blines),
+            italic=any(ln.get("italic") for ln in blines), color=color,
+            align=align, line_height=line_height)
+        # per-line styles: when any line varies from the block style, the
+        # block carries ALL its lines with their own styles, so rendering
+        # can mirror the original line by line.
+        bstyle = b["style"]
+        varies = any(
+            _line_style(ln)["font_size"] != bstyle["font_size"]
+            or _line_style(ln)["bold"] != bstyle["bold"]
+            or _line_style(ln)["italic"] != bstyle["italic"]
+            or _line_style(ln)["color"] != bstyle["color"]
+            or _line_style(ln)["align"] != bstyle["align"]
+            for ln in blines)
+        if varies:
+            b["lines"] = [{"text": ln["text"],
+                           "bbox": [round(v, 1) for v in ln["bbox"]],
+                           "style": _line_style(ln)} for ln in blines]
     return blocks
 
 
@@ -537,7 +638,7 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
             blocks.append(b)
 
         # --- text (or OCR when the page is effectively empty)
-        lines, body_size, char_lines = _lines_of_page(page)
+        lines, body_size, char_lines = _lines_of_page(page, table_bboxes)
         plain = " ".join(ln["text"] for ln in lines)
         if len(plain.strip()) < OCR_MIN_CHARS:
             ocr_blocks = _ocr_page(page)
@@ -582,6 +683,18 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
             bb = b.get("bbox") or [0, 0, 0, 0]
             return (bb[1], bb[0])
         blocks.sort(key=sort_key)
+        # paragraph spacing from the gaps to the neighbouring blocks
+        prev_bottom: float | None = None
+        for i, b in enumerate(blocks):
+            bb = b.get("bbox")
+            if b.get("type") in ("text", "heading") and "style" in b and bb:
+                sb = 0.0 if prev_bottom is None else max(0.0, bb[1] - prev_bottom)
+                b["style"]["space_before"] = round(sb, 1)
+                nxt = blocks[i + 1].get("bbox") if i + 1 < len(blocks) else None
+                sa = 0.0 if not nxt else max(0.0, nxt[1] - bb[3])
+                b["style"]["space_after"] = round(sa, 1)
+            if bb:
+                prev_bottom = bb[3] if prev_bottom is None else max(prev_bottom, bb[3])
         pages.append({"page": page_no, "blocks": blocks})
         if progress_cb:
             progress_cb(page_no, n_pages)

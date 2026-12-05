@@ -60,6 +60,15 @@
       صفحات اسکن‌شده با OCR فارسی و انگلیسی خوانده می‌شوند. فایل‌ها ۲ ساعت بعد حذف می‌شوند.</div>
       <input type="file" id="fileInput" accept=".pdf,.docx,.epub,.html,.htm,.txt,.md">
     </div>
+    <div style="margin-top:14px">
+      <div class="muted" style="margin-bottom:6px">یا لینک فایل را بدهید:</div>
+      <div style="display:flex; gap:8px">
+        <input type="url" id="urlInput" dir="ltr" placeholder="https://example.com/book.pdf"
+               style="flex:1; padding:10px 12px; border:1px solid var(--line); border-radius:10px; font-family:inherit; font-size:14px; min-width:0">
+        <button class="btn" id="urlBtn">استخراج از لینک</button>
+      </div>
+      <div class="muted">لینک مستقیم PDF ،DOCX ،EPUB ،HTML یا یک صفحهٔ وب — حداکثر ۱۰۰ مگابایت. فقط لینک‌های عمومی (http/https) پذیرفته می‌شوند.</div>
+    </div>
     <div id="progressWrap">
       <div id="bar"><div id="barFill"></div></div>
       <div id="status">در حال آپلود…</div>
@@ -117,6 +126,30 @@ drop.addEventListener('click', () => input.click());
 ['dragleave','drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('drag'); }));
 drop.addEventListener('drop', ev => { const f = ev.dataTransfer.files[0]; if (f) upload(f); });
 input.addEventListener('change', () => { if (input.files[0]) upload(input.files[0]); });
+
+document.getElementById('urlBtn').addEventListener('click', extractFromUrl);
+document.getElementById('urlInput').addEventListener('keydown', ev => { if (ev.key === 'Enter') extractFromUrl(); });
+
+async function extractFromUrl() {
+  const url = document.getElementById('urlInput').value.trim();
+  if (!url) { errorEl.textContent = 'لینک را وارد کنید.'; return; }
+  errorEl.textContent = ''; resultCard.style.display = 'none';
+  progressWrap.style.display = 'block'; barFill.style.width = '5%';
+  statusEl.textContent = 'در حال دانلود لینک…';
+  let res;
+  try {
+    res = await fetch('/api/extract-url', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }) });
+  } catch (e) { errorEl.textContent = 'خطا در اتصال به سرور.'; progressWrap.style.display = 'none'; return; }
+  if (!res.ok) {
+    const j = await res.json().catch(() => ({}));
+    errorEl.textContent = j.detail || ('خطا: ' + res.status);
+    progressWrap.style.display = 'none'; return;
+  }
+  jobId = (await res.json()).job_id;
+  poll();
+}
 
 async function upload(file) {
   errorEl.textContent = ''; resultCard.style.display = 'none';

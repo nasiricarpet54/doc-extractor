@@ -15,9 +15,48 @@ from docx.document import Document as DocxDocument
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-from .common import clean_text, count_words, detect_lang, normalize_text
+from .common import (clean_text, count_words, detect_lang, make_style,
+                     normalize_text)
 
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+_ALIGN_MAP = {0: "left", 1: "center", 2: "right", 3: "justify", 4: "justify"}
+
+
+def _paragraph_style(p: Paragraph, text: str) -> dict:
+    """Style from Word's own formatting: alignment, runs, spacing."""
+    al = p.alignment
+    align = _ALIGN_MAP.get(al.value) if al is not None else None
+    if align is None:
+        align = "right" if detect_lang(text) == "fa" else "left"
+    bold = any(r.bold for r in p.runs)
+    italic = any(r.italic for r in p.runs)
+    sizes = [r.font.size.pt for r in p.runs if r.font.size is not None]
+    font_size = max(set(sizes), key=sizes.count) if sizes else None
+    colors = []
+    for r in p.runs:
+        try:
+            rgb = r.font.color.rgb if r.font.color is not None else None
+        except Exception:
+            rgb = None
+        if rgb is not None:
+            colors.append("#" + str(rgb).lower())
+    color = max(set(colors), key=colors.count) if colors else None
+    fmt = p.paragraph_format
+    sb = fmt.space_before.pt if fmt.space_before is not None else 0.0
+    sa = fmt.space_after.pt if fmt.space_after is not None else 0.0
+    line_height = None
+    ls = fmt.line_spacing
+    if isinstance(ls, float):
+        line_height = ls
+    elif ls is not None and font_size:
+        try:
+            line_height = round(ls.pt / font_size, 2)
+        except Exception:
+            line_height = None
+    return make_style(font_size=font_size, bold=bold, italic=italic,
+                      color=color, align=align, line_height=line_height,
+                      space_before=sb, space_after=sa)
 
 
 def _iter_body(doc: DocxDocument):
@@ -82,9 +121,11 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
             level = _heading_level(el.style.name if el.style else "")
             if level:
                 blocks.append({"type": "heading", "level": level, "text": text,
-                               "lang": detect_lang(text)})
+                               "lang": detect_lang(text),
+                               "style": _paragraph_style(el, text)})
             else:
-                blocks.append({"type": "text", "text": text, "lang": detect_lang(text)})
+                blocks.append({"type": "text", "text": text, "lang": detect_lang(text),
+                               "style": _paragraph_style(el, text)})
                 total_words += count_words(text)
             if has_img and img_idx < len(images):
                 img_idx += 1

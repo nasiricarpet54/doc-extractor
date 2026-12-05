@@ -13,10 +13,99 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup, Tag
 
-from .common import clean_text, count_words, detect_lang, normalize_text
+from .common import (clean_text, count_words, detect_lang, make_style,
+                     normalize_text)
 
 BLOCK_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre",
               "blockquote", "table", "img", "figcaption"]
+
+
+def _parse_style_attr(style: str) -> dict:
+    out: dict[str, str] = {}
+    for part in (style or "").split(";"):
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _css_size_to_pt(value: str | None) -> float | None:
+    if not value:
+        return None
+    m = re.match(r"([\d.]+)\s*(pt|px|em|rem|%)?", value.strip())
+    if not m:
+        return None
+    num, unit = float(m.group(1)), m.group(2) or "px"
+    if unit == "pt":
+        return num
+    if unit == "px":
+        return num * 0.75
+    if unit in ("em", "rem"):
+        return num * 12.0
+    return None
+
+
+def _css_color_to_hex(value: str | None) -> str | None:
+    if not value:
+        return None
+    v = value.strip().lower()
+    if re.fullmatch(r"#[0-9a-f]{6}", v):
+        return v
+    if re.fullmatch(r"#[0-9a-f]{3}", v):
+        return "#" + "".join(c * 2 for c in v[1:])
+    m = re.fullmatch(r"rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", v)
+    if m:
+        return "#%02x%02x%02x" % tuple(int(x) for x in m.groups())
+    return None  # named colors: left unknown
+
+
+def _element_style(el: Tag, text: str) -> dict:
+    """Style from the source's own formatting: inline text-align (inherited
+    up the ancestors), align attributes, <center>, bold/italic tags and
+    inline font-size / color / line-height / margins."""
+    align = None
+    font_size = None
+    color = None
+    line_height = None
+    sb = sa = 0.0
+    node = el
+    while node is not None and getattr(node, "name", None):
+        if getattr(node, "name", None) == "center":
+            align = "center"
+        st = _parse_style_attr(node.get("style") or "")
+        if align is None and "text-align" in st:
+            a = st["text-align"].lower()
+            if a in ("right", "left", "center", "justify"):
+                align = a
+        if node.get("align"):
+            a = node.get("align").lower()
+            if align is None and a in ("right", "left", "center", "justify"):
+                align = a
+        if node is el:
+            if "font-size" in st:
+                font_size = _css_size_to_pt(st["font-size"])
+            if "color" in st:
+                color = _css_color_to_hex(st["color"])
+            if "line-height" in st:
+                try:
+                    line_height = float(st["line-height"])
+                except ValueError:
+                    pts = _css_size_to_pt(st["line-height"])
+                    if pts and font_size:
+                        line_height = round(pts / font_size, 2)
+            if "margin-top" in st:
+                sb = _css_size_to_pt(st["margin-top"]) or 0.0
+            if "margin-bottom" in st:
+                sa = _css_size_to_pt(st["margin-bottom"]) or 0.0
+        node = node.parent
+    if align is None:
+        align = "right" if detect_lang(text) == "fa" else "left"
+    bold = el.name in ("b", "strong") or el.find(["b", "strong"]) is not None
+    italic = el.name in ("i", "em") or el.find(["i", "em"]) is not None
+    return make_style(font_size=font_size, bold=bold, italic=italic,
+                      color=color, align=align, line_height=line_height,
+                      space_before=sb, space_after=sa)
 
 
 def _table_rows(table: Tag) -> list[list[str]]:
@@ -45,7 +134,8 @@ def _walk_soup(soup: BeautifulSoup, out_dir: Path, img_counter: list[int],
             text = clean_text(normalize_text(el.get_text(" ", strip=True)))
             if text:
                 blocks.append({"type": "heading", "level": int(el.name[1]),
-                               "text": text, "lang": detect_lang(text)})
+                               "text": text, "lang": detect_lang(text),
+                               "style": _element_style(el, text)})
                 words += count_words(text)
         elif el.name == "table":
             rows = _table_rows(el)
@@ -83,7 +173,8 @@ def _walk_soup(soup: BeautifulSoup, out_dir: Path, img_counter: list[int],
             if text:
                 prefix = "• " if el.name == "li" else ""
                 blocks.append({"type": "text", "text": prefix + text,
-                               "lang": detect_lang(text)})
+                               "lang": detect_lang(text),
+                               "style": _element_style(el, text)})
                 words += count_words(text)
     return blocks, words, tables
 
@@ -185,7 +276,9 @@ def extract_text(path: Path, out_dir: Path, progress_cb=None) -> dict:
         text = clean_text("\n".join(buf))
         buf.clear()
         if text:
-            blocks.append({"type": "text", "text": text, "lang": detect_lang(text)})
+            blocks.append({"type": "text", "text": text, "lang": detect_lang(text),
+                           "style": make_style(
+                               align="right" if detect_lang(text) == "fa" else "left")})
             words += count_words(text)
 
     while i < len(lines):
@@ -196,7 +289,9 @@ def extract_text(path: Path, out_dir: Path, progress_cb=None) -> dict:
                 flush()
                 text = clean_text(m.group(2))
                 blocks.append({"type": "heading", "level": len(m.group(1)),
-                               "text": text, "lang": detect_lang(text)})
+                               "text": text, "lang": detect_lang(text),
+                               "style": make_style(
+                                   align="right" if detect_lang(text) == "fa" else "left")})
                 words += count_words(text)
                 i += 1
                 continue
