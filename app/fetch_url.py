@@ -160,7 +160,8 @@ def _filename_from_headers(headers: http.client.HTTPMessage,
 
 
 def _open_validated(parsed: urllib.parse.ParseResult, ips: list[str],
-                    path: str, deadline: float):
+                    path: str, deadline: float,
+                    ssl_context: ssl.SSLContext | None = None):
     """Open a connection to a validated IP (Host header + SNI = hostname)."""
     hostname = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -169,10 +170,10 @@ def _open_validated(parsed: urllib.parse.ParseResult, ips: list[str],
     for ip in ips:
         try:
             if parsed.scheme == "https":
-                ctx = ssl.create_default_context()
-                conn = http.client.HTTPSConnection(
-                    ip, port, timeout=timeout, context=ctx,
-                    server_hostname=hostname)
+                ctx = ssl_context or ssl.create_default_context()
+                conn = _ValidatedIPHTTPSConnection(
+                    ip, port, tls_hostname=hostname,
+                    timeout=timeout, context=ctx)
             else:
                 conn = http.client.HTTPConnection(ip, port, timeout=timeout)
             headers = {"Host": hostname, "User-Agent": USER_AGENT,
@@ -184,15 +185,48 @@ def _open_validated(parsed: urllib.parse.ParseResult, ips: list[str],
         except Exception as exc:  # noqa: BLE001 - try the next resolved IP
             last_exc = exc
             continue
-    raise UrlFetchError(
-        f"دانلود لینک ناموفق بود ({last_exc or 'خطای اتصال'}).") from last_exc
+    # Short Persian message only — never leak the underlying exception text
+    # (it used to surface e.g. a Python TypeError) to the user.
+    raise UrlFetchError("دانلود لینک ناموفق بود؛ اتصال برقرار نشد.") from last_exc
 
 
-def fetch_url_to_file(url: str, dest_dir: Path) -> tuple[Path, str]:
+class _ValidatedIPHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection to a validated IP, TLS-checked against the hostname.
+
+    http.client.HTTPSConnection takes no server_hostname argument (it uses
+    self.host for SNI inside connect()), so connecting to a raw IP would
+    verify the certificate against the IP instead of the hostname — and
+    passing server_hostname= to __init__ raises TypeError. This subclass
+    keeps the validated IP as the TCP target but wraps the TLS socket with
+    the original hostname, so SNI and certificate verification still use
+    the hostname and the SSRF guard (connect only to the validated IP,
+    never re-resolve) is preserved.
+    """
+
+    def __init__(self, ip: str, port: int, *, tls_hostname: str,
+                 timeout: float, context: ssl.SSLContext):
+        super().__init__(ip, port, timeout=timeout, context=context)
+        self._tls_hostname = tls_hostname
+
+    def connect(self):
+        # TCP connect to the validated IP (HTTPConnection.connect uses
+        # self.host/self.port, which is the IP here) — same as stdlib.
+        http.client.HTTPConnection.connect(self)
+        # TLS wrap with the ORIGINAL hostname for SNI + cert verification.
+        server_hostname = self._tunnel_host or self._tls_hostname
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=server_hostname)
+
+
+def fetch_url_to_file(url: str, dest_dir: Path,
+                      ssl_context: ssl.SSLContext | None = None) -> tuple[Path, str]:
     """Download *url* into *dest_dir*.
 
     Returns (saved_path, filename). Raises UrlFetchError with a Persian
     message on any validation / network / size / type failure.
+
+    ssl_context overrides the default secure context (None = secure
+    default); it exists so tests can trust a local self-signed cert.
     """
     parsed = _validate_url(url)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -204,7 +238,8 @@ def fetch_url_to_file(url: str, dest_dir: Path) -> tuple[Path, str]:
         path = urllib.parse.urlparse(current).path or "/"
         if urllib.parse.urlparse(current).query:
             path += "?" + urllib.parse.urlparse(current).query
-        conn = _open_validated(parsed, ips, path, deadline)
+        conn = _open_validated(parsed, ips, path, deadline,
+                               ssl_context=ssl_context)
         try:
             resp = conn.getresponse()
             if resp.status in (301, 302, 303, 307, 308):

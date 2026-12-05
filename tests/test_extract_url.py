@@ -9,6 +9,8 @@ production). The rejection tests run WITHOUT it.
 
 from __future__ import annotations
 
+import ssl
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +19,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.fetch_url import fetch_url_to_file
 from app.main import app
 from tests.make_samples import FA_TITLE, SAMPLES
 
@@ -187,3 +190,54 @@ def test_url_rejects_redirect_loop(client, server_url, monkeypatch):
     r = client.post("/api/extract-url", json={"url": server_url + "/loop"})
     assert r.status_code == 400
     assert "۵" in r.json()["detail"] or "هدایت" in r.json()["detail"]
+
+
+# ---------------------------------------------------------------- https regression
+
+@pytest.fixture(scope="module")
+def https_server(tmp_path_factory):
+    """Local TLS server with a self-signed cert for 127.0.0.1.
+
+    Yields (base_url, cert_path). The cert carries SAN IP:127.0.0.1 so a
+    client context that trusts it verifies the hostname correctly.
+    """
+    d = tmp_path_factory.mktemp("https")
+    cert, key = d / "cert.pem", d / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", str(key), "-out", str(cert),
+                    "-days", "2", "-nodes",
+                    "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1"],
+                   check=True, capture_output=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(str(cert), str(key))
+    srv.socket = sctx.wrap_socket(srv.socket, server_side=True)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"https://127.0.0.1:{srv.server_address[1]}", str(cert)
+    srv.shutdown()
+
+
+def test_url_https_download_works(monkeypatch, https_server, tmp_path, client):
+    """Regression: every https:// link failed with
+    "HTTPSConnection.__init__() got an unexpected keyword argument
+    'server_hostname'" (fetch_url.py passed server_hostname= to a
+    constructor that does not accept it). The download must go through the
+    real code path — validated-IP connect with the hostname used for TLS
+    SNI + certificate verification — and return the real bytes."""
+    monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
+    url, cert = https_server
+    ctx = ssl.create_default_context(cafile=cert)
+    path, filename = fetch_url_to_file(url + "/sample_fa.pdf", tmp_path,
+                                       ssl_context=ctx)
+    assert filename == "sample_fa.pdf"
+    assert path.read_bytes() == (SAMPLES / "sample_fa.pdf").read_bytes()
+
+    # end-to-end: the downloaded bytes extract like the direct upload
+    saved = tmp_path / filename
+    path.rename(saved)
+    job_id = _upload_and_wait(client, saved)
+    result = client.get(f"/api/jobs/{job_id}/result").json()
+    assert result["stats"]["pages"] == 2
+    assert FA_TITLE in _all_text(result)
