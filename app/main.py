@@ -5,16 +5,21 @@ text (exact, all languages), all images, tables and charts as faithful
 structured data (JSON + ZIP with full.txt, document.md, tables/*.csv,
 images/*). Scanned PDF pages are OCR'd (Tesseract, fas+eng).
 
-Limits: 100 MB upload, 500 pages/file. Jobs live in memory + temp dir and
-are auto-deleted after 2 hours. No DB, no auth (public demo).
+Limits: 100 MB upload, 500 pages/file. Jobs live on disk under
+JOBS_DIR (one folder per job: input file, extracted.json, book.html,
+full.txt, document.md, document.docx, tables/*.csv, images/*, plus a
+job.json with the job's status). On startup the jobs registry is
+rebuilt from those folders, so a job created before a restart still
+answers its status and download afterwards. Jobs are auto-deleted
+after 2 hours. No DB, no auth (public demo).
 """
 
 from __future__ import annotations
 
 import asyncio
 import csv
-import io
 import json
+import os
 import shutil
 import threading
 import time
@@ -30,26 +35,33 @@ from pydantic import BaseModel
 from app.extract import SUPPORTED, extract_file
 from app.fetch_url import UrlFetchError, fetch_url_to_file
 from app.render_book import write_book_html
+from app.render_docx import write_document_docx
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-JOBS_DIR = BASE_DIR / "jobs"
-JOBS_DIR.mkdir(exist_ok=True)
+JOBS_DIR = Path(os.environ.get("DOC_EXTRACTOR_JOBS_DIR", BASE_DIR / "jobs"))
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_BYTES = 100 * 1024 * 1024
 JOB_TTL_SECONDS = 2 * 60 * 60
+# extractions run one at a time by default: a full book already takes
+# most of a 1 GB container, and two at once would OOM it.
+MAX_WORKERS = max(1, int(os.environ.get("DOC_EXTRACTOR_MAX_WORKERS", "1")))
+_extraction_semaphore = threading.BoundedSemaphore(MAX_WORKERS)
 
 from contextlib import asynccontextmanager
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _rehydrate_jobs()
     async def cleaner():
         while True:
             await asyncio.sleep(600)
             now = time.time()
             with jobs_lock:
                 stale = [jid for jid, j in jobs.items()
-                         if now - j["created_at"] > JOB_TTL_SECONDS]
+                         if now - j["created_at"] > JOB_TTL_SECONDS
+                         and j["status"] not in ("queued", "processing")]
                 for jid in stale:
                     jobs.pop(jid, None)
                     shutil.rmtree(_job_dir(jid), ignore_errors=True)
@@ -68,10 +80,94 @@ def _job_dir(job_id: str) -> Path:
     return JOBS_DIR / job_id
 
 
+def _save_job_meta(job_id: str) -> None:
+    """Persist a job's status to job.json (the disk is the source of
+    truth; the in-memory dict is only a cache)."""
+    job = jobs.get(job_id)
+    if not job:
+        return
+    meta = {k: v for k, v in job.items() if k != "result"}
+    try:
+        _job_dir(job_id).mkdir(parents=True, exist_ok=True)
+        (_job_dir(job_id) / "job.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _rehydrate_job(job_id: str) -> dict | None:
+    """Rebuild one job's registry entry from its folder on disk.
+
+    A folder with extracted.json is a finished job (status "done").
+    A folder without it was interrupted by a restart: it becomes
+    "error" with a clear Persian message instead of vanishing.
+    Returns the entry, or None when the folder holds no job at all.
+    """
+    d = _job_dir(job_id)
+    if not d.is_dir():
+        return None
+    meta: dict = {}
+    meta_path = d / "job.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    if (d / "extracted.json").exists():
+        entry = {"job_id": job_id,
+                 "filename": meta.get("filename", "document"),
+                 "status": "done", "progress": 1.0,
+                 "created_at": meta.get("created_at", d.stat().st_mtime)}
+        if meta.get("error"):
+            entry["error"] = meta["error"]
+    elif meta.get("filename"):
+        entry = {"job_id": job_id, "filename": meta["filename"],
+                 "status": "error", "progress": meta.get("progress", 0.0),
+                 "created_at": meta.get("created_at", d.stat().st_mtime),
+                 "error": "استخراج ناتمام ماند (سرور راه‌اندازی مجدد شد) — "
+                          "لطفاً فایل را دوباره بارگذاری کنید."}
+    else:
+        return None
+    with jobs_lock:
+        jobs[job_id] = entry
+    _save_job_meta(job_id)
+    return entry
+
+
+def _rehydrate_jobs() -> int:
+    """Rebuild the whole jobs registry from JOBS_DIR (startup).
+
+    Returns how many jobs were restored.
+    """
+    if not JOBS_DIR.is_dir():
+        return 0
+    count = 0
+    for d in sorted(JOBS_DIR.iterdir()):
+        if d.is_dir() and _rehydrate_job(d.name):
+            count += 1
+    return count
+
+
+def _get_job(job_id: str) -> dict | None:
+    """A job's registry entry, rehydrating it from disk when the
+    in-memory dict does not have it (e.g. after a restart)."""
+    with jobs_lock:
+        job = jobs.get(job_id)
+    if job is not None:
+        return job
+    return _rehydrate_job(job_id)
+
+
 def _set(job_id: str, **kw):
+    persist = False
     with jobs_lock:
         if job_id in jobs:
             jobs[job_id].update(kw)
+            # persist status changes (not per-page progress): the disk
+            # copy is what a restart rebuilds the registry from
+            persist = "status" in kw or "error" in kw
+    if persist:
+        _save_job_meta(job_id)
 
 
 def _progress(job_id: str):
@@ -81,11 +177,13 @@ def _progress(job_id: str):
 
 
 def _write_outputs(job_id: str, result: dict) -> None:
-    """Write extracted.json, full.txt, document.md, book.html, tables/*.csv."""
+    """Write extracted.json, full.txt, document.md, book.html,
+    document.docx, tables/*.csv."""
     d = _job_dir(job_id)
     (d / "extracted.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     write_book_html(result, d)
+    write_document_docx(result, d)
 
     txt_parts: list[str] = []
     md_parts: list[str] = []
@@ -130,18 +228,42 @@ def _write_outputs(job_id: str, result: dict) -> None:
     (d / "document.md").write_text(title + "\n".join(md_parts), encoding="utf-8")
 
 
+def _build_zip(job_id: str) -> Path:
+    """Build (or rebuild) the job's ZIP on disk once, so a download
+    streams a file instead of holding ~60 MB in memory."""
+    d = _job_dir(job_id)
+    zpath = d / "output.zip"
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name in ("extracted.json", "full.txt", "document.md",
+                     "book.html", "document.docx"):
+            p = d / name
+            if p.exists():
+                zf.write(p, name)
+        for f in sorted((d / "tables").glob("*.csv")):
+            zf.write(f, "tables/" + f.name)
+        for f in sorted((d / "images").glob("*")):
+            zf.write(f, "images/" + f.name)
+    return zpath
+
+
 def _run_extraction(job_id: str, filename: str, input_path: Path):
-    try:
-        _set(job_id, status="processing", progress=0.0)
-        out_dir = _job_dir(job_id)
-        result = extract_file(input_path, out_dir, _progress(job_id))
-        # extractors name the result after the saved input file ("input.pdf");
-        # show the real file name instead.
-        result["filename"] = filename
-        _write_outputs(job_id, result)
-        _set(job_id, status="done", progress=1.0, result=result)
-    except Exception as exc:  # noqa: BLE001
-        _set(job_id, status="error", error=str(exc))
+    # one extraction at a time (see MAX_WORKERS): a full book already
+    # takes most of a 1 GB container, and two at once would OOM it.
+    # The result itself is NOT kept in memory — it lives in
+    # extracted.json on disk and job_result reads it from there.
+    with _extraction_semaphore:
+        try:
+            _set(job_id, status="processing", progress=0.0)
+            out_dir = _job_dir(job_id)
+            result = extract_file(input_path, out_dir, _progress(job_id))
+            # extractors name the result after the saved input file ("input.pdf");
+            # show the real file name instead.
+            result["filename"] = filename
+            _write_outputs(job_id, result)
+            _build_zip(job_id)
+            _set(job_id, status="done", progress=1.0)
+        except Exception as exc:  # noqa: BLE001
+            _set(job_id, status="error", error=str(exc))
 
 
 def _start_job(filename: str, input_path: Path,
@@ -156,6 +278,7 @@ def _start_job(filename: str, input_path: Path,
         jobs[job_id] = {"job_id": job_id, "filename": filename,
                         "status": "queued", "progress": 0.0,
                         "created_at": time.time()}
+    _save_job_meta(job_id)
     background_tasks.add_task(_run_extraction, job_id, filename, input_path)
     return job_id
 
@@ -212,10 +335,9 @@ async def extract_url_endpoint(payload: UrlRequest,
 
 @app.get("/api/jobs/{job_id}")
 async def job_status(job_id: str):
-    with jobs_lock:
-        job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "کاری با این شناسه یافت نشد.")
     return {"job_id": job_id, "filename": job["filename"],
             "status": job["status"], "progress": job["progress"],
             "error": job.get("error")}
@@ -223,20 +345,22 @@ async def job_status(job_id: str):
 
 @app.get("/api/jobs/{job_id}/result")
 async def job_result(job_id: str):
-    with jobs_lock:
-        job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "کاری با این شناسه یافت نشد.")
     if job["status"] != "done":
         raise HTTPException(409, f"Job is {job['status']}")
-    return JSONResponse(job["result"])
+    p = _job_dir(job_id) / "extracted.json"
+    if not p.exists():
+        raise HTTPException(404, "نتیجهٔ این کار روی دیسک یافت نشد.")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
 @app.get("/api/jobs/{job_id}/book.html")
 async def job_book(job_id: str):
     p = _job_dir(job_id) / "book.html"
     if not p.exists():
-        raise HTTPException(404, "Book page not found (job not done?)")
+        raise HTTPException(404, "صفحهٔ کتاب یافت نشد (کار هنوز تمام نشده است؟)")
     return FileResponse(p, media_type="text/html")
 
 
@@ -244,38 +368,55 @@ async def job_book(job_id: str):
 async def job_image(job_id: str, name: str):
     p = _job_dir(job_id) / "images" / name
     if not p.exists():
-        raise HTTPException(404, "Image not found")
+        raise HTTPException(404, "تصویر یافت نشد.")
     return FileResponse(p)
 
 
 @app.get("/api/jobs/{job_id}/download")
 async def job_download(job_id: str):
-    with jobs_lock:
-        job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "کاری با این شناسه یافت نشد.")
     if job["status"] != "done":
         raise HTTPException(409, f"Job is {job['status']}")
     d = _job_dir(job_id)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name in ("extracted.json", "full.txt", "document.md", "book.html"):
-            zf.write(d / name, name)
-        for f in sorted((d / "tables").glob("*.csv")):
-            zf.write(f, "tables/" + f.name)
-        for f in sorted((d / "images").glob("*")):
-            zf.write(f, "images/" + f.name)
-    buf.seek(0)
+    zpath = d / "output.zip"
+    if not zpath.exists():
+        # a job restored from an older run without a cached ZIP
+        zpath = await asyncio.to_thread(_build_zip, job_id)
     stem = Path(job["filename"]).stem
-    return _zip_response(buf, stem)
+    return FileResponse(zpath, media_type="application/zip",
+                        filename=f"{stem}-extracted.zip")
 
 
-def _zip_response(buf: io.BytesIO, stem: str):
-    from fastapi.responses import StreamingResponse
-    buf.seek(0)
-    return StreamingResponse(
-        buf, media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{stem}-extracted.zip"'})
+@app.get("/api/jobs/{job_id}/document.docx")
+async def job_document_docx(job_id: str):
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+    if job["status"] != "done":
+        raise HTTPException(409, f"Job is {job['status']}")
+    p = _job_dir(job_id) / "document.docx"
+    if not p.exists():
+        raise HTTPException(404, "فایل ورد یافت نشد.")
+    return FileResponse(
+        p, media_type="application/vnd.openxmlformats-officedocument."
+                      "wordprocessingml.document",
+        filename=f"{Path(job['filename']).stem}.docx")
+
+
+@app.get("/api/jobs/{job_id}/full.txt")
+async def job_full_text(job_id: str):
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+    if job["status"] != "done":
+        raise HTTPException(409, f"Job is {job['status']}")
+    p = _job_dir(job_id) / "full.txt"
+    if not p.exists():
+        raise HTTPException(404, "متن کامل یافت نشد.")
+    return FileResponse(p, media_type="text/plain; charset=utf-8",
+                        filename=f"{Path(job['filename']).stem}.txt")
 
 
 app.mount("/", StaticFiles(directory=str(BASE_DIR / "static"), html=True), name="static")

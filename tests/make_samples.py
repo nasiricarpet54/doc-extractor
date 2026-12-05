@@ -81,6 +81,254 @@ def visual(text: str) -> str:
     return get_display(arabic_reshaper.reshape(text))
 
 
+def visual_keep_zwnj(text: str) -> str:
+    """Like visual(), but KEEPS the ZWNJ (get_display drops it).
+
+    arabic_reshaper preserves U+200C between its two letters; reversing
+    the reshaped string by hand keeps it between the same two letters
+    in visual order. Used for the ZWNJ test PDF, which must carry real
+    ZWNJ chars (like the real InDesign book does).
+    """
+    import arabic_reshaper
+    return arabic_reshaper.reshape(text)[::-1]
+
+
+# ---------------------------------------------------------------- new samples
+
+ZWNJ_WORDS = ["می‌شود", "کتاب‌ها", "مغازه‌هایی", "گفت‌وگوی",
+              "خانواده‌تان", "می‌کنند"]
+ZWNJ_PARA = ("می‌شود کتاب‌ها را خواند. مغازه‌هایی که در شهر هستند "
+             "خانواده‌تان را خوشحال می‌کنند و گفت‌وگوی خوبی دارند.")
+ZWNJ_SPLIT_PARA = "می شود کتاب ها را خواند و می کنند کار ها را درست."
+MATH_LINES = [
+    # (fragments, expected) — fragments are drawn as separate text
+    # objects on nearly the same baseline (y jittered a few points,
+    # like the real textbook), so the extractor must merge them.
+    ([("2", 12, 0), ("2", 8, 4), ("*", 12, 0), ("3", 12, 0),
+      ("+", 12, 0), ("4", 12, 0)], "۲² × ۳ + ۴"),
+    ([("2", 12, 0), ("4", 8, 4), ("*", 12, 0), ("2", 12, 0),
+      ("-", 12, 0), ("3", 12, 0)], "۲⁴ × ۲ − ۳"),
+    ([("12", 12, 0), ("/", 12, 0), ("3", 12, 0), ("=", 12, 0),
+      ("4", 12, 0)], "۱۲÷۳=۴"),
+]
+DIGITS_FA = "من 2 کتاب در سال 1402 خریدم و 15 صفحه خواندم."
+DIGITS_FA_EXPECTED = "من ۲ کتاب در سال ۱۴۰۲ خریدم و ۱۵ صفحه خواندم."
+DIGITS_AR = "اشتريت 3 كتب في عام 2024 وقرأت 10 صفحات."
+DIGITS_AR_EXPECTED = "اشتریت ۳ کتب فی عام ۲۰۲۴ وقرأت ۱۰ صفحات."
+DIGITS_EN = "I bought ۲ books in ۲۰۲۴ and read ۱۵ pages."
+DIGITS_EN_EXPECTED = "I bought 2 books in 2024 and read 15 pages."
+ALIGN_FA_JUSTIFY = ("این متن برای آزمون تراز نوشته شده است. هر خط این بند باید تمام عرض "
+                    "ستون را پر کند تا هم‌تراز شناخته شود. خط آخر معمولا کوتاه‌تر است.")
+ORDER_RIGHT_COL = "ستون راست اول است و باید اول خوانده شود."
+ORDER_LEFT_COL = "ستون چپ دوم است و باید بعد خوانده شود."
+SCAN_PARA_LINES = [
+    "این یک آزمون ریاضی است که به صورت اسکن شده آمده است.",
+    "در این آزمون دانش‌آموز باید مسئله‌ها را با دقت حل کند.",
+    "هر مسئله دو نمره دارد و زمان آزمون شصت دقیقه است.",
+]
+
+
+def make_zwnj_pdf(font_path: Path) -> None:
+    """Persian lines with real ZWNJ chars + a space-split line for the
+    repair pass."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    pdfmetrics.registerFont(TTFont("Vazir", str(font_path)))
+    W, H = A4
+    out = SAMPLES / "sample_zwnj.pdf"
+    c = canvas.Canvas(str(out), pagesize=A4)
+    c.setFont("Vazir", 14)
+    c.drawRightString(W - 50, H - 70, visual_keep_zwnj(" ".join(ZWNJ_WORDS)))
+    c.setFont("Vazir", 12)
+    y = H - 120
+    for line in wrap_visual_lines(ZWNJ_PARA, "Vazir", 12, W - 100):
+        c.drawRightString(W - 50, y, visual_keep_zwnj(line))
+        y -= 22
+    y -= 10
+    # the same words with a plain space instead of ZWNJ: the repair pass
+    # must restore them (this is what a ZWNJ-less PDF looks like)
+    for line in wrap_visual_lines(ZWNJ_SPLIT_PARA, "Vazir", 12, W - 100):
+        c.drawRightString(W - 50, y, visual_keep_zwnj(line))
+        y -= 22
+    c.showPage()
+    c.save()
+    print("wrote", out)
+
+
+def make_math_pdf(font_path: Path) -> None:
+    """Math expressions drawn as separate fragments (exponents raised
+    and smaller, operators detached), plus a stacked fraction."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    pdfmetrics.registerFont(TTFont("Vazir", str(font_path)))
+    W, H = A4
+    out = SAMPLES / "sample_math.pdf"
+    c = canvas.Canvas(str(out), pagesize=A4)
+    y = H - 80
+    for frags, _expected in MATH_LINES:
+        # LTR: draw left-to-right from x=60, y jittered +-2pt so each
+        # fragment is its own rawdict line (like the real textbook)
+        x = 60
+        for i, (txt, size, dy) in enumerate(frags):
+            c.setFont("Helvetica", size)
+            c.drawString(x, y + dy + (2 if i % 2 else -2), txt)
+            x += pdfmetrics.stringWidth(txt, "Helvetica", size) + 4
+        y -= 40
+    # stacked fraction: 3 over 4, centred on x=120
+    c.setFont("Helvetica", 12)
+    c.drawCentredString(120, y + 8, "3")
+    c.line(100, y + 2, 140, y + 2)
+    c.drawCentredString(120, y - 16, "4")
+    c.showPage()
+    c.save()
+    print("wrote", out)
+
+
+def make_digits_pdf(font_path: Path) -> None:
+    """One Persian, one Arabic and one English paragraph, each with
+    digits in the 'wrong' script for its language."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    pdfmetrics.registerFont(TTFont("Vazir", str(font_path)))
+    W, H = A4
+    out = SAMPLES / "sample_digits.pdf"
+    c = canvas.Canvas(str(out), pagesize=A4)
+    c.setFont("Vazir", 12)
+    y = H - 70
+    for line in wrap_visual_lines(DIGITS_FA, "Vazir", 12, W - 100):
+        c.drawRightString(W - 50, y, visual(line))
+        y -= 22
+    y -= 10
+    for line in wrap_visual_lines(DIGITS_AR, "Vazir", 12, W - 100):
+        c.drawRightString(W - 50, y, visual(line))
+        y -= 22
+    y -= 10
+    # English with Persian digits: Helvetica has no Persian-digit glyphs
+    # (reportlab would mangle them), so draw it with the Persian font
+    # left-to-right — the extractor still reads it as a Latin line.
+    c.setFont("Vazir", 12)
+    c.drawString(50, y, DIGITS_EN)
+    c.showPage()
+    c.save()
+    print("wrote", out)
+
+
+def make_align_pdf(font_path: Path) -> None:
+    """Alignment-override cases: a Persian paragraph drawn left-aligned
+    (geometry says left, the rule must override to right/justify) and
+    an English paragraph drawn right-aligned (must override to
+    left/justify), plus a centered Persian heading and a justified
+    Persian paragraph."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    pdfmetrics.registerFont(TTFont("Vazir", str(font_path)))
+    W, H = A4
+    out = SAMPLES / "sample_align.pdf"
+    c = canvas.Canvas(str(out), pagesize=A4)
+    c.setFont("Vazir", 16)
+    c.drawCentredString(W / 2, H - 70, visual_keep_zwnj("عنوان وسط‌چین"))
+    # Persian paragraph drawn LEFT-aligned (drawString from the left)
+    c.setFont("Vazir", 12)
+    y = H - 120
+    for line in wrap_visual_lines(ALIGN_FA_JUSTIFY, "Vazir", 12, W - 100):
+        c.drawString(50, y, visual(line))
+        y -= 22
+    y -= 10
+    # single short Persian line, drawn left -> must become right
+    c.drawString(50, y, visual_keep_zwnj("خط کوتاه فارسی"))
+    y -= 30
+    # English paragraph drawn RIGHT-aligned
+    c.setFont("Helvetica", 12)
+    c.drawRightString(W - 50, y, "This English paragraph is drawn right-aligned on purpose.")
+    y -= 22
+    c.drawRightString(W - 50, y, "The extractor must never leave it right-aligned.")
+    y -= 30
+    # single short English line, drawn right -> must become left
+    c.drawRightString(W - 50, y, "Short English line")
+    y -= 30
+    # justified Persian paragraph (the normal case)
+    c.setFont("Vazir", 12)
+    draw_justified_rtl(c, ALIGN_FA_JUSTIFY, "Vazir", 12, W - 50, y, W - 100)
+    c.showPage()
+    c.save()
+    print("wrote", out)
+
+
+def make_scanned_para_pdf(font_path: Path) -> None:
+    """A synthetic scanned Persian page: real paragraphs as an image
+    (Naskh font, 300 DPI), a light CamScanner watermark, garbage lines
+    ('@ @ @', 'cpl'), plus a second, blank page that yields no text."""
+    from PIL import Image, ImageDraw, ImageFont
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    font = ImageFont.truetype(str(get_font_naskh()), 64,
+                              layout_engine=ImageFont.Layout.BASIC)
+    small = ImageFont.truetype(str(get_font_naskh()), 44,
+                               layout_engine=ImageFont.Layout.BASIC)
+    img = Image.new("RGB", (2480, 3508), "white")
+    d = ImageDraw.Draw(img)
+    y = 400
+    for line in SCAN_PARA_LINES:
+        d.text((2360, y), visual(line), font=font, fill="black", anchor="ra")
+        y += 180
+    # watermark + garbage, like a real CamScanner page
+    d.text((2360, 3200), visual("CamScanner"), font=small,
+           fill=(200, 200, 200), anchor="ra")
+    d.text((120, 3200), "@ @ @ cpl", font=small, fill=(180, 180, 180))
+    png_path = SAMPLES / "scan_para_page.png"
+    img.save(png_path)
+    blank = Image.new("RGB", (2480, 3508), "white")
+    blank_path = SAMPLES / "scan_blank_page.png"
+    blank.save(blank_path)
+    out = SAMPLES / "sample_scanned_para.pdf"
+    c = canvas.Canvas(str(out), pagesize=A4)
+    c.drawImage(str(png_path), 0, 0, width=A4[0], height=A4[1])
+    c.showPage()
+    c.drawImage(str(blank_path), 0, 0, width=A4[0], height=A4[1])
+    c.showPage()
+    c.save()
+    print("wrote", out)
+
+
+def make_order_pdf(font_path: Path) -> None:
+    """Two-column RTL page: the right column must read first."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    pdfmetrics.registerFont(TTFont("Vazir", str(font_path)))
+    W, H = A4
+    out = SAMPLES / "sample_order.pdf"
+    c = canvas.Canvas(str(out), pagesize=A4)
+    c.setFont("Vazir", 12)
+    # right column [300, 545], left column [50, 280] — same rows
+    y = H - 80
+    for line in wrap_visual_lines(ORDER_RIGHT_COL, "Vazir", 12, 245):
+        c.drawRightString(545, y, visual(line))
+        y -= 22
+    y = H - 80
+    for line in wrap_visual_lines(ORDER_LEFT_COL, "Vazir", 12, 230):
+        c.drawRightString(280, y, visual(line))
+        y -= 22
+    c.showPage()
+    c.save()
+    print("wrote", out)
+
+
 def make_chart_jpeg() -> bytes:
     """A simple bar chart as JPEG bytes (kept for byte-equality checks)."""
     from PIL import Image, ImageDraw
@@ -392,4 +640,10 @@ if __name__ == "__main__":
     make_docx(chart)
     make_epub(chart)
     make_html(chart)
+    make_zwnj_pdf(font)
+    make_math_pdf(font)
+    make_digits_pdf(font)
+    make_align_pdf(font)
+    make_scanned_para_pdf(font)
+    make_order_pdf(font)
     print("samples ready in", SAMPLES)

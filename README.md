@@ -26,7 +26,8 @@
 - صفحات PDF بدون لایهٔ متن (اسکن‌شده / عکس) با **OCR در ۳۰۰ DPI** خوانده می‌شوند و بلوک‌ها با `ocr: true` علامت می‌خورند؛ رندر ۳۰۰ DPI صفحه هم به‌صورت JPEG کم‌حجم ذخیره می‌شود.
 - نمودارهای برداری (vector) PDF به‌صورت تصویر رندر و استخراج می‌شوند.
 - جدول‌ها از چیدمان خطوط و متن تشخیص داده می‌شوند (نه فقط جدول‌های برچسب‌خورده): هندسهٔ جدول با pdfplumber به دست می‌آید و متن هر سلول از کاراکترهای خام PDF بر اساس موقعیت بازسازی می‌شود (ترتیب منطقی راست‌به‌چپ برای جدول‌های فارسی)؛ «جدول‌های» تک‌ستونه (جعبهٔ متن قاب‌دار) حذف می‌شوند.
-- خروجی ZIP شامل: `extracted.json` (دادهٔ ساخت‌یافتهٔ کامل)، `full.txt`، `document.md`، **`book.html`** (کل کتاب به‌صورت صفحهٔ وب)، `tables/*.csv`، `images/*`.
+- خروجی ZIP شامل: `extracted.json` (دادهٔ ساخت‌یافتهٔ کامل)، `full.txt`، `document.md`، **`book.html`** (کل کتاب به‌صورت صفحهٔ وب)، **`document.docx`** (سند Word)، `tables/*.csv`، `images/*`.
+- **خروجی Word (.docx):** دکمهٔ «دانلود ورد» در صفحهٔ نتیجه و مسیر `GET /api/jobs/{id}/document.docx` — سند Word با همان پاراگراف‌ها و سبک‌ها (اندازهٔ قلم، پررنگ/ایتالیک، رنگ، تراز و راست‌به‌چپ بودن پاراگراف‌های فارسی)، تصاویر سر جایشان با کیفیت اصلی و جدول‌های واقعی Word. تراز هر پاراگراف به زبان آن بستگی دارد: فارسی/عربی هم‌تراز یا راست، لاتین هم‌تراز یا چپ.
 
 ## محدودیت‌ها (نسخهٔ ۱)
 
@@ -55,7 +56,9 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | GET | `/api/jobs/{id}` | وضعیت و پیشرفت `{status, progress}` |
 | GET | `/api/jobs/{id}/result` | JSON کامل استخراج |
 | GET | `/api/jobs/{id}/book.html` | کل کتاب به‌صورت صفحهٔ وب (صفحه‌به‌صفحه، با تصاویر و جدول‌ها) |
-| GET | `/api/jobs/{id}/download` | ZIP شامل JSON، TXT، MD، **book.html**، CSV جدول‌ها، تصاویر |
+| GET | `/api/jobs/{id}/document.docx` | سند Word (.docx) — پاراگراف‌ها با سبک و تراز، تصاویر، جدول‌های واقعی |
+| GET | `/api/jobs/{id}/full.txt` | متن کامل به‌صورت فایل متنی |
+| GET | `/api/jobs/{id}/download` | ZIP شامل JSON، TXT، MD، **book.html**، **document.docx**، CSV جدول‌ها، تصاویر |
 | GET | `/api/jobs/{id}/images/{name}` | یک تصویر استخراج‌شده |
 
 ساختار JSON خروجی:
@@ -119,7 +122,11 @@ summarizing, no rewriting — for reuse in websites, mobile apps and programs.
   are blocked as an SSRF guard). Persian (Farsi) is a first-class citizen.
 - **Outputs:** full text with bounding boxes, headings, tables (also as CSV),
   all images, vector charts rendered to images — as `extracted.json` plus
-  `full.txt`, `document.md` and a ZIP bundle. Every text block also carries a
+  `full.txt`, `document.md`, `book.html` and a **Word document
+  (`document.docx`, `GET /api/jobs/{id}/document.docx`)** with the same
+  paragraphs and styles (font size, bold/italic, color, alignment and RTL
+  direction for Persian paragraphs), images inline at original quality and
+  real Word tables — and a ZIP bundle. Every text block also carries a
   `style` object (font size, bold/italic, color, alignment right/left/center/
   justify, line height, space before/after); PDF alignment is detected from
   line geometry against the text column, DOCX/EPUB/HTML keep the source's

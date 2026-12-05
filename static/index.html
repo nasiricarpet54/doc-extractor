@@ -86,6 +86,7 @@
     </div>
     <div>
       <button class="btn" id="dlZip">دانلود ZIP کامل</button>
+      <button class="btn gold" id="dlDocx">دانلود ورد (.docx)</button>
       <button class="btn gold" id="dlJson">دانلود JSON</button>
       <button class="btn" id="dlTxt">متن کامل (TXT)</button>
       <button class="btn gold" id="viewBook">مشاهده به‌صورت صفحهٔ وب</button>
@@ -104,6 +105,7 @@
     <p class="muted">
       <code>extracted.json</code> دادهٔ ساخت‌یافتهٔ کامل (بلوک‌ها، جدول‌ها، تصاویر با مختصات)؛
       <code>full.txt</code> متن کامل؛ <code>document.md</code> نسخهٔ مارک‌داون؛
+      <code>document.docx</code> نسخهٔ ورد با همان استایل‌ها، تصاویر و جدول‌ها؛
       <code>book.html</code> کل کتاب به‌صورت یک صفحهٔ وب زیبا، صفحه‌به‌صفحه با شمارهٔ واقعی هر صفحه؛
       <code>tables/*.csv</code> هر جدول یک فایل؛ <code>images/*</code> همهٔ تصاویر.
       برای استفاده در وب، اپ موبایل و برنامه‌ها، <code>extracted.json</code> منبع اصلی است.
@@ -192,12 +194,13 @@ function showResult() {
   document.getElementById('stImages').textContent = result.stats.images;
   document.getElementById('stTables').textContent = result.stats.tables;
   document.getElementById('dlZip').onclick = () => window.open('/api/jobs/' + jobId + '/download');
+  document.getElementById('dlDocx').onclick = () => window.open('/api/jobs/' + jobId + '/document.docx');
   document.getElementById('dlJson').onclick = () => {
     const blob = new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
     a.download = result.filename.replace(/\.[^.]+$/, '') + '-extracted.json'; a.click();
   };
-  document.getElementById('dlTxt').onclick = () => window.open('/api/jobs/' + jobId + '/download');
+  document.getElementById('dlTxt').onclick = () => window.open('/api/jobs/' + jobId + '/full.txt');
   document.getElementById('viewBook').onclick = () => window.open('/api/jobs/' + jobId + '/book.html', '_blank');
   renderTab();
 }

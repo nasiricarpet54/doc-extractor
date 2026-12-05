@@ -34,9 +34,14 @@ from pathlib import Path
 import pymupdf
 
 from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
-                     detect_lang, make_style, normalize_persian_text,
-                     normalize_text, paragraph_align, rgb_int_to_hex,
-                     visual_line_to_logical)
+                     detect_lang, fix_align_for_lang, fix_align_side_only,
+                     is_brand_text, is_garbage_ocr_line,
+                     is_logo_like_image, is_low_quality_ocr_line,
+                     make_style, normalize_digits, normalize_math_operators,
+                     normalize_persian_text, normalize_text,
+                     ocr_plausible_fraction, paragraph_align,
+                     repair_persian_zwnj, rgb_int_to_hex, to_subscript,
+                     to_superscript, visual_line_to_logical)
 
 OCR_MIN_CHARS = 20
 OCR_DPI = 300
@@ -52,15 +57,27 @@ BROWSER_FORMATS = {"jpeg", "jpg", "png", "gif", "webp"}
 
 # ---------------------------------------------------------------- OCR helpers
 
-def _run_tesseract_tsv(png_path: Path, lang: str = "fas+eng") -> list[dict]:
-    """Run tesseract, parse TSV word output, group into line blocks."""
-    with tempfile.TemporaryDirectory() as td:
-        base = str(Path(td) / "ocr")
-        subprocess.run(
-            ["tesseract", str(png_path), base, "--psm", "6", "-l", lang, "tsv"],
-            check=True, capture_output=True, timeout=300,
-        )
-        tsv = (Path(base + ".tsv")).read_text(encoding="utf-8", errors="replace")
+def _run_tesseract_tsv(png_path: Path, lang: str = "fas+eng",
+                       psm: str = "6") -> list[dict]:
+    """Run tesseract, parse TSV word output, group into line blocks.
+
+    Returns lines: {"text", "bbox_px"} in tesseract's reading order
+    (word_num follows reading order: right-to-left for Persian,
+    left-to-right for English). A tesseract failure returns [] instead
+    of raising, so one bad page never kills the whole job.
+    """
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            base = str(Path(td) / "ocr")
+            subprocess.run(
+                ["tesseract", str(png_path), base, "--psm", psm,
+                 "-l", lang, "tsv"],
+                check=True, capture_output=True, timeout=300,
+            )
+            tsv = (Path(base + ".tsv")).read_text(encoding="utf-8",
+                                                  errors="replace")
+    except Exception:
+        return []
     lines: dict[tuple[int, int, int], list[dict]] = {}
     for row in tsv.splitlines()[1:]:
         cols = row.split("\t")
@@ -72,6 +89,7 @@ def _run_tesseract_tsv(png_path: Path, lang: str = "fas+eng") -> list[dict]:
             block_num, par_num, line_num = int(cols[2]), int(cols[3]), int(cols[4])
             left, top, w, h = (int(float(cols[6])), int(float(cols[7])),
                                int(float(cols[8])), int(float(cols[9])))
+            conf = float(cols[10])
             text = cols[11].strip()
         except ValueError:
             continue
@@ -79,7 +97,8 @@ def _run_tesseract_tsv(png_path: Path, lang: str = "fas+eng") -> list[dict]:
             continue
         key = (block_num, par_num, line_num)
         lines.setdefault(key, []).append(
-            {"left": left, "top": top, "w": w, "h": h, "text": text})
+            {"left": left, "top": top, "w": w, "h": h, "text": text,
+             "conf": conf})
     blocks = []
     for key in sorted(lines):
         # Keep tesseract's TSV row order: word_num follows reading order
@@ -90,62 +109,159 @@ def _run_tesseract_tsv(png_path: Path, lang: str = "fas+eng") -> list[dict]:
         y0 = min(wd["top"] for wd in words)
         x1 = max(wd["left"] + wd["w"] for wd in words)
         y1 = max(wd["top"] + wd["h"] for wd in words)
-        blocks.append({"text": text, "bbox_px": [x0, y0, x1, y1]})
+        confs = [wd["conf"] for wd in words if wd["conf"] >= 0]
+        blocks.append({"text": text, "bbox_px": [x0, y0, x1, y1],
+                       "conf": sum(confs) / len(confs) if confs else 100.0})
     return blocks
 
 
-def _ocr_page(page: pymupdf.Page) -> list[dict]:
-    pix = page.get_pixmap(dpi=OCR_DPI)
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-        pix.save(tf.name)
-        tmp = Path(tf.name)
+def _preprocess_for_ocr(png_path: Path) -> Path:
+    """Grayscale + autocontrast the render for tesseract.
+
+    Scans (especially phone photos) come out low-contrast; a grayscale,
+    contrast-stretched copy reads noticeably better. Returns the path of
+    the processed copy (a sibling temp file the caller removes).
+    """
     try:
-        raw = _run_tesseract_tsv(tmp, "fas+eng")
-    finally:
-        tmp.unlink(missing_ok=True)
-    blocks = []
+        from PIL import Image, ImageOps
+        img = Image.open(png_path).convert("L")
+        img = ImageOps.autocontrast(img)
+        out = png_path.with_suffix(".proc.png")
+        img.save(out)
+        return out
+    except Exception:
+        return png_path
+
+
+def _group_ocr_lines(raw: list[dict], page_lang: str) -> list[dict]:
+    """Group OCR lines into paragraph blocks in correct reading order.
+
+    Tesseract emits one block per TSV line — a paragraph arrives as a
+    dozen fragments. Lines are sorted top-to-bottom (within one row band,
+    right-to-left for Persian, left-to-right for Latin) and merged into
+    a paragraph when the vertical gap is small and the lines share the
+    text column. Garbage lines (watermarks, symbol noise, short Latin
+    fragments on a Persian page) are dropped.
+    """
+    lines: list[dict] = []
     for b in raw:
         x0, y0, x1, y1 = [v * 72.0 / OCR_DPI for v in b["bbox_px"]]
-        # tesseract's TSV word order is logical (reading) order for Persian
-        # — only light normalization, no visual inversion.
         text = clean_text(normalize_text(b["text"]))
         if not text:
             continue
-        blocks.append({
-            "type": "text", "text": text,
-            "bbox": [round(v, 1) for v in (x0, y0, x1, y1)],
-            "lang": detect_lang(text), "ocr": True,
-        })
+        if is_garbage_ocr_line(text, page_lang):
+            continue
+        if is_low_quality_ocr_line(text, b.get("conf", 100.0)):
+            continue
+        lang = detect_lang(text)
+        text = normalize_digits(text, lang)
+        text = normalize_math_operators(text)
+        text = repair_persian_zwnj(text)
+        if not text.strip():
+            continue
+        lines.append({"text": text, "bbox": [round(v, 1) for v in (x0, y0, x1, y1)],
+                      "lang": lang})
+    if not lines:
+        return []
+    lines = _sort_lines_reading_order(
+        [{**ln, "size": ln["bbox"][3] - ln["bbox"][1]} for ln in lines])
+    blocks: list[dict] = []
+    for ln in lines:
+        if blocks and blocks[-1]["type"] == "text":
+            prev = blocks[-1]
+            gap = ln["bbox"][1] - prev["bbox"][3]
+            if gap < max(8.0, 0.9 * (ln["bbox"][3] - ln["bbox"][1])) and \
+                    _x_overlap(ln["bbox"], prev["bbox"]) >= 0.3:
+                prev["text"] += "\n" + ln["text"]
+                prev["bbox"] = [min(prev["bbox"][0], ln["bbox"][0]),
+                                min(prev["bbox"][1], ln["bbox"][1]),
+                                max(prev["bbox"][2], ln["bbox"][2]),
+                                max(prev["bbox"][3], ln["bbox"][3])]
+                prev["_langs"].append(ln["lang"])
+                continue
+        blocks.append({"type": "text", "text": ln["text"], "bbox": ln["bbox"],
+                       "lang": ln["lang"], "ocr": True, "_langs": [ln["lang"]]})
+    for b in blocks:
+        langs = b.pop("_langs")
+        b["lang"] = "fa" if langs.count("fa") >= langs.count("en") else "en"
+        est_size = round((b["bbox"][3] - b["bbox"][1]) / 1.2, 1)
+        n_lines = b["text"].count("\n") + 1
+        align = "right" if b["lang"] == "fa" else "left"
+        # multi-line OCR paragraphs are justified, like print paragraphs
+        if n_lines > 1:
+            align = "justify"
+        b["style"] = make_style(
+            font_size=est_size if est_size > 0 else None, align=align)
     if blocks:
-        # alignment from geometry, like text lines; font size is estimated
-        # from the line height (no font info survives OCR).
         col_x0 = min(b["bbox"][0] for b in blocks)
         col_x1 = max(b["bbox"][2] for b in blocks)
         for b in blocks:
-            bb = b["bbox"]
-            est_size = round((bb[3] - bb[1]) / 1.2, 1)
-            b["style"] = make_style(
-                font_size=est_size if est_size > 0 else None,
-                align=detect_align(bb[0], bb[2], col_x0, col_x1))
+            # geometry refines the side only when it clearly disagrees
+            geo = detect_align(b["bbox"][0], b["bbox"][2], col_x0, col_x1)
+            if geo == "center":
+                b["style"]["align"] = "center"
+            else:
+                b["style"]["align"] = fix_align_side_only(
+                    b["style"]["align"], b["lang"])
     return blocks
 
 
-def _save_ocr_render(page: pymupdf.Page, out_dir: Path, img_counter: list[int]) -> dict | None:
-    """Save the 300-DPI page render as an efficient JPEG (for scanned pages)."""
+def _ocr_page(page: pymupdf.Page, out_dir: Path,
+              img_counter: list[int]) -> tuple[list[dict], dict | None, str, int, float]:
+    """OCR one scanned page: render ONCE at 300 DPI, read it, save the
+    render as an efficient JPEG from the same pixels.
+
+    Returns (blocks, render_record, status, word_count,
+    plausible_fraction). status is 'ok' when text was found, 'empty'
+    when tesseract found nothing even after a second attempt with
+    sparse-text segmentation (--psm 11). plausible_fraction is the
+    share of raw OCR tokens that look like real words — near 1.0 for
+    a text page, ~0.2 when tesseract is reading a map/diagram. A page
+    that yields no text is never silently image-only: the caller adds
+    a Persian notice block for it.
+    """
+    pix = page.get_pixmap(dpi=OCR_DPI)
+    tmp: Path | None = None
+    proc: Path | None = None
+    render = None
+    flat = ""
     try:
         from PIL import Image
-        pix = page.get_pixmap(dpi=OCR_DPI)
         if pix.n > 3:
             pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
         img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         img_counter[0] += 1
         name = f"img_{img_counter[0]:03d}.jpg"
-        img.save(out_dir / name, "JPEG", quality=OCR_JPEG_QUALITY, optimize=True)
-        return {"id": f"img_{img_counter[0]:03d}", "filename": name,
-                "width": pix.width, "height": pix.height,
-                "format": "jpeg", "original": False, "source": "ocr-render"}
+        img.save(out_dir / name, "JPEG", quality=OCR_JPEG_QUALITY,
+                 optimize=True)
+        render = {"id": f"img_{img_counter[0]:03d}", "filename": name,
+                  "width": pix.width, "height": pix.height,
+                  "format": "jpeg", "original": False, "source": "ocr-render"}
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            pix.save(tf.name)
+            tmp = Path(tf.name)
+        proc = _preprocess_for_ocr(tmp)
+        raw = _run_tesseract_tsv(proc, "fas+eng", "6")
+        flat = " ".join(b["text"] for b in raw)
+        blocks = _group_ocr_lines(raw, detect_lang(flat))
+        if not blocks and count_words(flat) < 20:
+            # psm 6 found almost nothing readable: try sparse-text
+            # segmentation once before giving up (a real text page
+            # misread at psm 6; a diagram page yields many words and
+            # is not retried).
+            raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+            flat = " ".join(b["text"] for b in raw)
+            blocks = _group_ocr_lines(raw, detect_lang(flat))
+        words = sum(count_words(b["text"]) for b in blocks)
+        status = "ok" if blocks else "empty"
     except Exception:
-        return None
+        return [], render, "empty", 0, 0.0
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        if proc is not None and proc != tmp:
+            proc.unlink(missing_ok=True)
+    return blocks, render, status, words, ocr_plausible_fraction(flat)
 
 
 # ---------------------------------------------------------------- text / tables
@@ -158,11 +274,11 @@ def _median(values: list[float]) -> float:
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
 
 
-def _rebuild_visual_line(chars: list[tuple[float, float, str, float]]) -> str:
+def _rebuild_visual_line(chars: list[tuple[float, float, str, float, float]]) -> str:
     """Rebuild one line's logical text from its chars in content order.
 
     Sorts left-to-right (visual order), inverting RTL lines back to
-    logical order. Two glyph quirks are handled:
+    logical order. Three glyph quirks are handled:
     - Zero-width glyphs (a ligature part such as the alef in «ما», or a
       combining mark) carry a degenerate bbox at the glyph origin, which
       is NOT where the ink sits: anchor them to their partner — the next
@@ -172,10 +288,31 @@ def _rebuild_visual_line(chars: list[tuple[float, float, str, float]]) -> str:
       ordered by storage order: storage is read from the x trend along
       content order (logical storage: x descends; visual: x ascends), and
       ties are reversed for logical storage, kept for visual.
+    - Joiner chars (ZWNJ U+200C, ZWJ U+200D, hair space U+200A, ZWSP
+      U+200B) are placed by GEOMETRY, not by content order or by x:
+      in InDesign PDFs the char stream is run-scrambled, so a
+      joiner's content-order neighbours are in other words entirely,
+      and its bbox starts at the neighbouring letter's x0, so
+      x-sorting lands it one letter too early («مغازه‌ی» ->
+      «مغاز‌ه»). The joiner's x0 sits exactly at the junction — it
+      equals the x1 of the glyph it follows in visual order (the
+      ZWNJ at 371.7 ends the «هایی» whose ه ends at 371.7) — so the
+      joiner goes right after the last visual char whose right edge
+      is at (or just before) the joiner's left edge.
+    - Raised/lowered chars (superscripts/subscripts, e.g. the 2 in 2²)
+      are mapped to Unicode superscripts/subscripts inline.
     """
+    # (x0, x1, char, size, y1); joiners are positioned by geometry.
+    joiners: list[tuple[int, str, float]] = []
+    body: list[tuple[float, float, str, float, float]] = []
+    for i, ch in enumerate(chars):
+        if ch[2] in _JOINER_CHARS:
+            joiners.append((i, ch[2], ch[0]))
+        else:
+            body.append(ch)
     desc = asc = 0
     prev_x = None
-    for (cx0, _cx1, _c, _s) in chars:
+    for (cx0, _cx1, _c, _s, _y) in body:
         if prev_x is not None:
             if cx0 < prev_x - 0.5:
                 desc += 1
@@ -185,25 +322,264 @@ def _rebuild_visual_line(chars: list[tuple[float, float, str, float]]) -> str:
     logical_storage = desc >= asc
 
     def _key(i: int):
-        x0, x1, c, _size = chars[i]
+        x0, x1, c, _size, _y = body[i]
         tie = -i if logical_storage else i
         if x1 - x0 < 0.5:  # zero-width: anchor to its partner, sort before it
             if unicodedata.category(c).startswith("M"):
                 if i > 0:
-                    return (chars[i - 1][0], 0, tie)
-            elif i + 1 < len(chars):
-                return (chars[i + 1][0], 0, tie)
+                    return (body[i - 1][0], 0, tie)
+            elif i + 1 < len(body):
+                return (body[i + 1][0], 0, tie)
         return (x0, 1, tie)
 
-    order = sorted(range(len(chars)), key=_key)
-    visual = "".join(chars[i][2] for i in order)
+    order = sorted(range(len(body)), key=_key)
+    # raised/lowered chars (superscripts/subscripts) map to Unicode
+    # super/subscript chars inline; the baseline is the median char
+    # bottom, and only smaller-size chars count (marks share the span
+    # size, so diacritics are not affected).
+    display: dict[int, str] = {}
+    if body:
+        baseline = _median([c[4] for c in body])
+        med_size = _median([c[3] for c in body])
+        for bi, (x0, x1, c, size, y1) in enumerate(body):
+            if size < 0.9 * med_size and baseline - y1 > 0.3 * size:
+                display[bi] = to_superscript(c)
+            elif size < 0.9 * med_size and y1 - baseline > 0.3 * size:
+                display[bi] = to_subscript(c)
+            else:
+                display[bi] = c
+    # Place each joiner by geometry (see the docstring): right after
+    # the last visual char whose right edge is at (or just before)
+    # the joiner's left edge. All positions are computed against the
+    # body-only sequence first, then the sequence is built in one
+    # pass — inserting one by one would shift every later position
+    # and push the ZWNJ into the next word.
+    visual_seq: list[str] = [display[i] for i in order]
+    pos_of_body = {body_i: pos for pos, body_i in enumerate(order)}
+    insertions: dict[int, list[str]] = {}
+
+    def _add_insertion(pos: int, jc: str) -> None:
+        # several joiners can target one spot; keep them in content
+        # order for visual storage, reversed for logical storage
+        lst = insertions.setdefault(pos, [])
+        if logical_storage:
+            lst.insert(0, jc)
+        else:
+            lst.append(jc)
+
+    for _ci, jc, jx0 in joiners:
+        after = -1
+        for bi, (_bx0, bx1, _bc, _bs, _by) in enumerate(body):
+            if bx1 <= jx0 + 0.5:
+                after = max(after, pos_of_body[bi])
+        _add_insertion(after + 1, jc)
+    merged: list[str] = []
+    for pos in range(len(visual_seq) + 1):
+        merged.extend(insertions.get(pos, []))
+        if pos < len(visual_seq):
+            merged.append(visual_seq[pos])
+    visual = "".join(merged)
     n_fa = len(ARABIC_LETTER.findall(visual))
     n_lat = len(re.findall(r"[A-Za-z]", visual))
     if n_fa > n_lat:
         text = visual_line_to_logical(visual)
     else:
         text = visual
-    return clean_text(normalize_persian_text(text))
+    text = clean_text(normalize_persian_text(text))
+    # digits follow the line's language — but only when the line has
+    # letters to tell the language from; a digits-only line keeps its
+    # digits and the block/table level decides (page language).
+    if n_fa + n_lat > 0:
+        lang = "fa" if n_fa >= n_lat else "en"
+        text = normalize_digits(text, lang)
+    text = normalize_math_operators(text)
+    text = repair_persian_zwnj(text)
+    return text
+
+
+
+# joiner chars whose bbox starts at a neighbour's x0 — never x-sorted
+_JOINER_CHARS = {"\u200c", "\u200d", "\u200a", "\u200b"}
+
+
+_MATH_CHARS = set("0123456789۰-۹٠-٩+-*/×÷−=().,%²³⁴⁵⁶⁷⁸⁹⁰¹⁺⁻⁼⁽⁾₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
+
+
+def _is_math_like(text: str) -> bool:
+    """True if a line is a math fragment (digits/operators, no letters)."""
+    if not text or not text.strip():
+        return False
+    letters = [c for c in text if c.isalpha()]
+    if letters:
+        return False
+    return any(c.isdigit() or c in "+-*/×÷−=()" for c in text)
+
+
+def _merge_math_rows(lines: list[dict],
+                     table_bboxes: list[list[float]] | None = None) -> list[dict]:
+    """Merge one math expression's fragments into a single line.
+
+    Math typesetting often emits every glyph as its own rawdict line, so
+    an expression like 2² × 3 + 4 arrives as single characters stacked
+    vertically. Lines in the same visual row band (baseline proximity,
+    allowing superscript/subscript offsets) with small horizontal gaps
+    are merged into one line; superscripts stay inline (², ³, …) and
+    operators stay attached to their operands. Real paragraph gaps are
+    never merged: two lines only join when their baselines are within
+    half a font size and the horizontal gap is small. Lines inside a
+    table are never merged (they belong to different cells).
+    """
+    if len(lines) < 2:
+        return lines
+    in_table = [bool(table_bboxes and _inside_table(ln["bbox"], table_bboxes))
+                for ln in lines]
+    # sort by row band, then x — math reads left-to-right
+    idx = sorted(range(len(lines)),
+                 key=lambda i: ((lines[i]["bbox"][1] + lines[i]["bbox"][3]) / 2,
+                                lines[i]["bbox"][0]))
+    used = [False] * len(lines)
+    out: list[dict] = []
+    for pos in range(len(idx)):
+        i = idx[pos]
+        if used[i] or in_table[i]:
+            if not used[i]:
+                out.append(lines[i])
+                used[i] = True
+            continue
+        # grow a row-band cluster starting at line i
+        cluster = [i]
+        used[i] = True
+        cy = (lines[i]["bbox"][1] + lines[i]["bbox"][3]) / 2
+        size = lines[i]["size"]
+        j = pos + 1
+        while j < len(idx):
+            k = idx[j]
+            if used[k] or in_table[k]:
+                j += 1
+                continue
+            ky = (lines[k]["bbox"][1] + lines[k]["bbox"][3]) / 2
+            if abs(ky - cy) > 0.5 * max(size, lines[k]["size"]):
+                break
+            # horizontal gap to the nearest line already in the cluster
+            kx0 = lines[k]["bbox"][0]
+            gap = min(abs(kx0 - lines[m]["bbox"][2]) for m in cluster)
+            gap = min(gap, min(abs(lines[k]["bbox"][2] - lines[m]["bbox"][0])
+                               for m in cluster))
+            if gap > 3.0 * max(size, lines[k]["size"]):
+                j += 1
+                continue
+            cluster.append(k)
+            used[k] = True
+            size = max(size, lines[k]["size"])
+            j += 1
+        if len(cluster) > 1 and all(
+                _is_math_like(lines[m]["text"]) for m in cluster):
+            out.append(_join_math_cluster([lines[m] for m in cluster]))
+        else:
+            for m in cluster:
+                out.append(lines[m])
+    # keep the page's top-to-bottom order for the rest of the pipeline
+    out.sort(key=lambda ln: (ln["bbox"][1], ln["bbox"][0]))
+    return out
+
+
+def _join_math_cluster(parts: list[dict]) -> dict:
+    """Join one row-band cluster of math fragments into a single line.
+
+    Fragments are ordered left-to-right; a raised/lowered fragment
+    (superscript/subscript) attaches to its base with no space, an
+    operator gets spaces around it, and digit fragments join with a
+    space only when the gap is wide.
+    """
+    parts = sorted(parts, key=lambda ln: ln["bbox"][0])
+    main = max(parts, key=lambda ln: ln["size"])
+    baseline = main["bbox"][3]
+    main_size = main["size"]
+    text_parts: list[str] = []
+    prev = None
+    for ln in parts:
+        t = ln["text"].strip()
+        if not t:
+            continue
+        # raised / lowered fragment -> superscript / subscript, no space
+        if ln is not main and ln["size"] < 0.9 * main_size:
+            if baseline - ln["bbox"][3] > 0.25 * main_size:
+                t = to_superscript(t)
+            elif ln["bbox"][3] - baseline > 0.25 * main_size:
+                t = to_subscript(t)
+        if prev is not None:
+            gap = ln["bbox"][0] - prev["bbox"][2]
+            is_op = t in {"*", "+", "-", "×", "÷", "−", "=", "/"} or \
+                prev["text"].strip() in {"*", "+", "-", "×", "÷", "−", "=", "/"}
+            raised = ln["text"].strip() != t  # superscript/subscript mapped
+            if is_op or raised:
+                text_parts.append(" ")
+            elif gap > 0.6 * main_size:
+                text_parts.append(" ")
+        text_parts.append(t)
+        prev = ln
+    x0 = min(ln["bbox"][0] for ln in parts)
+    y0 = min(ln["bbox"][1] for ln in parts)
+    x1 = max(ln["bbox"][2] for ln in parts)
+    y1 = max(ln["bbox"][3] for ln in parts)
+    return {"text": "".join(text_parts), "size": main_size,
+            "bold": any(ln.get("bold") for ln in parts),
+            "italic": any(ln.get("italic") for ln in parts),
+            "color": main.get("color"),
+            "bbox": [x0, y0, x1, y1]}
+
+
+def _merge_fractions(lines: list[dict],
+                     table_bboxes: list[list[float]] | None = None) -> list[dict]:
+    """Merge a stacked fraction (numerator over denominator) into 'a/b'.
+
+    Two short math-like lines, one above the other, vertically aligned
+    (x-centres close) with a baseline gap of ~0.7–1.6 font sizes, are a
+    fraction, not two expressions. The result keeps '/' (a fraction, not
+    a division), so the operator normalizer leaves it alone.
+    """
+    if len(lines) < 2:
+        return lines
+    in_table = [bool(table_bboxes and _inside_table(ln["bbox"], table_bboxes))
+                for ln in lines]
+    order = sorted(range(len(lines)), key=lambda i: (lines[i]["bbox"][1],
+                                                     lines[i]["bbox"][0]))
+    used = [False] * len(lines)
+    out: list[dict] = []
+    for pos, i in enumerate(order):
+        if used[i]:
+            continue
+        used[i] = True
+        merged = lines[i]
+        if not in_table[i] and _is_math_like(lines[i]["text"]):
+            for j in order[pos + 1:]:
+                if used[j] or in_table[j]:
+                    continue
+                a, b = lines[i], lines[j]
+                ax = (a["bbox"][0] + a["bbox"][2]) / 2
+                bx = (b["bbox"][0] + b["bbox"][2]) / 2
+                gap = b["bbox"][1] - a["bbox"][3]
+                size = max(a["size"], b["size"])
+                if (abs(ax - bx) <= 0.5 * size and 0.2 * size <= gap <= 1.6 * size
+                        and _is_math_like(b["text"])
+                        and len(a["text"].strip()) <= 4
+                        and len(b["text"].strip()) <= 4):
+                    merged = {
+                        "text": f"{a['text'].strip()}/{b['text'].strip()}",
+                        "size": size,
+                        "bold": a.get("bold") or b.get("bold"),
+                        "italic": a.get("italic") or b.get("italic"),
+                        "color": a.get("color"),
+                        "bbox": [min(a["bbox"][0], b["bbox"][0]),
+                                 a["bbox"][1],
+                                 max(a["bbox"][2], b["bbox"][2]),
+                                 b["bbox"][3]],
+                    }
+                    used[j] = True
+                    break
+        out.append(merged)
+    out.sort(key=lambda ln: (ln["bbox"][1], ln["bbox"][0]))
+    return out
 
 
 def _cell_text_from_chars(char_lines: list[list[dict]],
@@ -224,12 +600,45 @@ def _cell_text_from_chars(char_lines: list[list[dict]],
         if not frag:
             continue
         cy = sum((c["y0"] + c["y1"]) / 2 for c in frag) / len(frag)
-        tuples = [(c["x0"], c["x1"], c["c"], c["size"]) for c in frag]
+        tuples = [(c["x0"], c["x1"], c["c"], c["size"], c["y1"]) for c in frag]
         t = _rebuild_visual_line(tuples)
         if t:
             fragments.append((cy, t))
     fragments.sort(key=lambda f: f[0])
     return "\n".join(t for _cy, t in fragments)
+
+
+def _split_line_by_gap(chars, line_chars, threshold: float
+                       ) -> list[tuple[list, list]]:
+    """Split one rawdict line at a wide empty horizontal gap.
+
+    PyMuPDF merges two columns that share a row into a single line
+    before _lines_of_page sees it, so the two columns end up as one
+    block with no space between them. Sort the chars by x and split
+    where the empty gap between two neighbours exceeds the threshold
+    (a column gutter; a justified line's word gaps are ~3pt, so a
+    12pt+ gap is not a word space). Each group keeps its chars in
+    content order, so _rebuild_visual_line still sees the right
+    storage order for ZWNJ placement.
+    """
+    if len(chars) < 2:
+        return [(chars, line_chars)]
+    order = sorted(range(len(chars)), key=lambda i: chars[i][0])
+    groups_idx: list[list[int]] = [[order[0]]]
+    for prev, cur in zip(order, order[1:]):
+        if chars[cur][0] - chars[prev][1] > threshold:
+            groups_idx.append([cur])
+        else:
+            groups_idx[-1].append(cur)
+    if len(groups_idx) == 1:
+        return [(chars, line_chars)]
+    out = []
+    for g in groups_idx:
+        keep = set(g)
+        out.append(([chars[i] for i in range(len(chars)) if i in keep],
+                    [line_chars[i] for i in range(len(line_chars))
+                     if i in keep]))
+    return out
 
 
 def _lines_of_page(page: pymupdf.Page,
@@ -248,6 +657,9 @@ def _lines_of_page(page: pymupdf.Page,
     Each line also carries its run style (size, bold, italic, color) from
     the rawdict spans, and its alignment detected from the line bbox
     against the page's text column (table lines excluded from the column).
+    Math fragments in one visual row band are merged into a single line
+    (see _merge_math_rows), and stacked fractions into 'a/b'.
+    Scanner-branding lines (CamScanner etc.) are dropped here.
     """
     d = page.get_text("rawdict")
     sizes: list[float] = []
@@ -257,8 +669,8 @@ def _lines_of_page(page: pymupdf.Page,
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
-            # (x0, x1, char, size) in content order
-            chars: list[tuple[float, float, str, float]] = []
+            # (x0, x1, char, size, y1) in content order
+            chars: list[tuple[float, float, str, float, float]] = []
             line_chars: list[dict] = []
             line_bold = False
             line_italic = False
@@ -276,27 +688,39 @@ def _lines_of_page(page: pymupdf.Page,
                 for ch in span.get("chars", []):
                     c = ch.get("c", "")
                     if c:
-                        chars.append((ch["bbox"][0], ch["bbox"][2], c, size))
+                        chars.append((ch["bbox"][0], ch["bbox"][2], c, size,
+                                      ch["bbox"][3]))
                         line_chars.append({"x0": ch["bbox"][0], "x1": ch["bbox"][2],
                                            "y0": ch["bbox"][1], "y1": ch["bbox"][3],
                                            "c": c, "size": size})
             if not chars:
                 continue
-            char_lines.append(line_chars)
-            sizes.append(max(c[3] for c in chars))
-            text = _rebuild_visual_line(chars)
-            if not text:
-                continue
-            x0, y0, x1, y1 = line.get("bbox", [0, 0, 0, 0])
+            # PyMuPDF merges two columns on one row into a single line:
+            # split at a wide empty horizontal gap before rebuilding.
             size = max(c[3] for c in chars)
+            groups = _split_line_by_gap(chars, line_chars, max(12.0, size))
+            _lx0, y0, _lx1, y1 = line.get("bbox", [0, 0, 0, 0])
             color = None
             if line_colors:
                 # most common span color on the line
                 color = rgb_int_to_hex(max(set(line_colors),
                                            key=line_colors.count))
-            lines.append({"text": text, "size": size, "bold": line_bold,
-                          "italic": line_italic, "color": color,
-                          "bbox": [x0, y0, x1, y1]})
+            for gchars, gline_chars in groups:
+                char_lines.append(gline_chars)
+                sizes.append(max(c[3] for c in gchars))
+                text = _rebuild_visual_line(gchars)
+                if not text:
+                    continue
+                if is_brand_text(text):
+                    continue  # scanner-app branding / watermark, not content
+                gx0 = min(c[0] for c in gchars)
+                gx1 = max(c[1] for c in gchars)
+                gsize = max(c[3] for c in gchars)
+                lines.append({"text": text, "size": gsize, "bold": line_bold,
+                              "italic": line_italic, "color": color,
+                              "bbox": [gx0, y0, gx1, y1]})
+    lines = _merge_math_rows(lines, table_bboxes)
+    lines = _merge_fractions(lines, table_bboxes)
     # text column from lines outside tables; alignment per line vs the column
     col_lines = [ln for ln in lines
                  if not (table_bboxes and _inside_table(ln["bbox"], table_bboxes))]
@@ -337,20 +761,63 @@ def _line_style(ln: dict) -> dict:
             "align": ln.get("align", "left")}
 
 
-def _group_lines(lines: list[dict], body_size: float) -> list[dict]:
+def _sort_lines_reading_order(lines: list[dict]) -> list[dict]:
+    """Order lines as they are read: top to bottom; within one visual
+    row band, right-to-left for RTL lines and left-to-right for Latin
+    lines (a two-column page reads column by column, not across)."""
+    if not lines:
+        return lines
+    med_size = _median([ln["size"] for ln in lines])
+    band_h = max(6.0, 0.5 * med_size)
+    ordered = sorted(lines, key=lambda ln: (ln["bbox"][1] + ln["bbox"][3]) / 2)
+    bands: list[list[dict]] = []
+    for ln in ordered:
+        cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
+        if bands:
+            bcy = sum((b["bbox"][1] + b["bbox"][3]) / 2 for b in bands[-1]) / len(bands[-1])
+            if abs(cy - bcy) <= band_h:
+                bands[-1].append(ln)
+                continue
+        bands.append([ln])
+    out: list[dict] = []
+    for band in bands:
+        fa = sum(len(ARABIC_LETTER.findall(b["text"])) for b in band)
+        lat = sum(len(re.findall(r"[A-Za-z]", b["text"])) for b in band)
+        if fa >= lat:
+            out.extend(sorted(band, key=lambda ln: -ln["bbox"][0]))
+        else:
+            out.extend(sorted(band, key=lambda ln: ln["bbox"][0]))
+    return out
+
+
+def _x_overlap(a: list[float], b: list[float]) -> float:
+    """Horizontal overlap of two bboxes as a fraction of the smaller width."""
+    ox = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    w = min(a[2] - a[0], b[2] - b[0])
+    return ox / max(1.0, w)
+
+
+def _group_lines(lines: list[dict], body_size: float,
+                 default_lang: str = "fa") -> list[dict]:
     """Group sorted lines into paragraph blocks; infer headings by size.
 
     Each block carries a ``style`` object (font size / bold / italic /
     color / alignment / line height / spacing). When a line's style differs
     from its block's, the block also carries a ``lines`` list with the
     per-line styles, so the rendering can mirror the original line by line.
+    A line only joins the previous paragraph when it sits in the same
+    text column (x-overlap), so a sidebar or margin note never merges
+    into the body text. Alignment follows the block's language: Persian
+    paragraphs are justified (multi-line) or right, Latin paragraphs
+    justified or left — never the other side. Blocks with no letters at
+    all (a lone page number) follow the page's language (default_lang).
     """
     heading_sizes = sorted({ln["size"] for ln in lines if ln["size"] >= body_size * 1.3},
                            reverse=True)
     level_of = {sz: i + 1 for i, sz in enumerate(heading_sizes)}
 
     blocks: list[dict] = []
-    lines = sorted(lines, key=lambda ln: (ln["bbox"][1], ln["bbox"][0]))
+    lines = _sort_lines_reading_order(lines)
     for ln in lines:
         if ln["size"] in level_of:
             blocks.append({"type": "heading", "level": level_of[ln["size"]],
@@ -361,7 +828,8 @@ def _group_lines(lines: list[dict], body_size: float) -> list[dict]:
         if blocks and blocks[-1]["type"] == "text":
             prev = blocks[-1]
             gap = ln["bbox"][1] - prev["bbox"][3]
-            if gap < max(6.0, 0.9 * ln["size"]):
+            if gap < max(6.0, 0.9 * ln["size"]) and \
+                    _x_overlap(ln["bbox"], prev["bbox"]) >= 0.4:
                 prev["text"] += "\n" + ln["text"]
                 prev["bbox"] = [min(prev["bbox"][0], ln["bbox"][0]),
                                 min(prev["bbox"][1], ln["bbox"][1]),
@@ -374,13 +842,31 @@ def _group_lines(lines: list[dict], body_size: float) -> list[dict]:
 
     for b in blocks:
         blines = b.pop("_lines")
+        # block language: from its letters, or the page's language when
+        # the block has none (a lone number, a formula).
+        b_text = "\n".join(ln["text"] for ln in blines)
+        if ARABIC_LETTER.search(b_text) or re.search(r"[A-Za-z]", b_text):
+            lang = detect_lang(b_text)
+        else:
+            lang = default_lang
+        b["lang"] = lang
+        for ln in blines:
+            # digits-only lines have no language of their own: they follow
+            # the block's language (a Persian paragraph's '1402' is ۱۴۰۲).
+            # Lines with letters were already normalized per-line.
+            if not ARABIC_LETTER.search(ln["text"]) and \
+                    not re.search(r"[A-Za-z]", ln["text"]):
+                ln["text"] = normalize_digits(ln["text"], lang)
+        b["text"] = "\n".join(ln["text"] for ln in blines)
         # block style: dominant size, any bold/italic, dominant color,
-        # paragraph alignment from the line alignments.
+        # paragraph alignment from the line alignments, then the
+        # language-dependent alignment rule.
         sizes = [ln["size"] for ln in blines]
         font_size = max(set(sizes), key=sizes.count)
         colors = [ln.get("color") for ln in blines if ln.get("color")]
         color = max(set(colors), key=colors.count) if colors else None
         align = paragraph_align([ln.get("align", "left") for ln in blines])
+        align = fix_align_for_lang(align, lang, len(blines) > 1)
         line_height = None
         if len(blines) > 1:
             gaps = []
@@ -396,8 +882,12 @@ def _group_lines(lines: list[dict], body_size: float) -> list[dict]:
             align=align, line_height=line_height)
         # per-line styles: when any line varies from the block style, the
         # block carries ALL its lines with their own styles, so rendering
-        # can mirror the original line by line.
+        # can mirror the original line by line. Per-line alignment gets
+        # the side-only language override (never left for Persian, never
+        # right for Latin).
         bstyle = b["style"]
+        for ln in blines:
+            ln["align"] = fix_align_side_only(ln.get("align", "left"), lang)
         varies = any(
             _line_style(ln)["font_size"] != bstyle["font_size"]
             or _line_style(ln)["bold"] != bstyle["bold"]
@@ -492,32 +982,30 @@ def _vector_chart_images(page: pymupdf.Page, out_dir: Path, img_counter: list[in
 
 # ---------------------------------------------------------------- main entry
 
-def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
-    """Extract a PDF into the v1 JSON structure. out_dir holds images/."""
+TABLE_CHUNK_PAGES = 10  # pdfplumber pages per open (see below)
+
+
+def _tables_for_chunk(path: Path, start: int, count: int) -> dict[int, list[dict]]:
+    """pdfplumber table GEOMETRY for a chunk of pages (0-based).
+
+    pdfplumber/pdfminer keeps every visited page's layout in memory:
+    running find_tables over all 120 pages in one open grows RSS by
+    ~240 MB and never gives it back — enough, with the rest of the
+    pipeline, to OOM a 1 GB container. Opening a fresh pdfplumber for
+    each 10-page chunk bounds that to ~30 MB with no slowdown.
+    Cell text is NOT taken from pdfplumber (its order mixes logical and
+    visual order within one table); only the geometry is used, and cell
+    text is rebuilt from the position-corrected rawdict lines.
+    PyMuPDF find_tables is NOT used: it is ~1-4 s/page on dense books
+    and merges columns worse. Single-column "tables" (bordered text
+    boxes) are dropped.
+    """
     import pdfplumber
 
-    images_dir = out_dir / "images"
-    images_dir.mkdir(parents=True, exist_ok=True)
-    doc = pymupdf.open(path)
-    n_pages = len(doc)
-    if n_pages > 500:
-        raise ValueError("PDF has more than 500 pages (limit 500)")
-
-    # --- global pass: collect every soft-mask xref so masks are never emitted
-    smask_xrefs: set[int] = set()
-    for pno in range(n_pages):
-        for img in doc[pno].get_images(full=True):
-            if img[1]:
-                smask_xrefs.add(img[1])
-
-    # --- tables per page: pdfplumber GEOMETRY only. Cell text is filled
-    # from the rawdict lines in the page loop (pdfminer cell text mixes
-    # logical and visual order within one table). PyMuPDF find_tables is
-    # NOT used: it is ~1-4 s/page on dense books and merges columns worse.
-    # Single-column "tables" (bordered text boxes) are dropped.
-    tables_by_page: dict[int, list[dict]] = {}
+    out: dict[int, list[dict]] = {}
     with pdfplumber.open(path) as pdf:
-        for i, p in enumerate(pdf.pages):
+        for i in range(start, min(start + count, len(pdf.pages))):
+            p = pdf.pages[i]
             entries: list[dict] = []
             try:
                 found = p.find_tables() or []
@@ -537,7 +1025,105 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
                     continue
                 entries.append({"bbox": [float(v) for v in t.bbox],
                                 "rows_geo": rows_geo})
-            tables_by_page[i] = entries
+            out[i] = entries
+    return out
+
+
+def _sort_blocks_reading_order(blocks: list[dict]) -> list[dict]:
+    """Order a page's blocks as they are read: top to bottom; within one
+    visual row band, right-to-left for RTL-dominant pages and
+    left-to-right for Latin pages (so a right-column block comes before
+    a left-column block on a Persian page, not after it)."""
+    if not blocks:
+        return blocks
+    fa = sum(len(ARABIC_LETTER.findall(b.get("text", "")))
+             for b in blocks if "text" in b)
+    lat = sum(len(re.findall(r"[A-Za-z]", b.get("text", "")))
+              for b in blocks if "text" in b)
+    rtl = fa >= lat
+    band_h = 24.0
+
+    def key(b: dict):
+        bb = b.get("bbox") or [0, 0, 0, 0]
+        band = int(bb[1] // band_h)
+        x = -bb[0] if rtl else bb[0]
+        return (band, x, bb[1])
+
+    return sorted(blocks, key=key)
+
+
+def _drop_repeated_margin_lines(result: dict) -> int:
+    """Drop watermark / running-header lines that repeat identically in
+    the page margin on many pages (e.g. a scanner's «CamScanner» footer
+    or a site watermark). Only short, non-numeric lines in the top or
+    bottom margin band (70 pt) that repeat on 4+ pages are dropped, so
+    real content — worksheet labels, table month names, page numbers —
+    is untouched.
+    """
+    from collections import Counter
+    occurrences: dict[str, list[tuple[int, dict, int]]] = {}
+    for page in result["pages"]:
+        # page height from the blocks themselves (A4 ~842 pt by default)
+        height = 842.0
+        for b in page["blocks"]:
+            bb = b.get("bbox") or [0, 0, 0, 0]
+            height = max(height, bb[3])
+        for b in page["blocks"]:
+            if b.get("type") not in ("text", "heading"):
+                continue
+            bb = b.get("bbox") or [0, 0, 0, 0]
+            in_margin = bb[1] < 70 or bb[3] > height - 70
+            if not in_margin:
+                continue
+            for li, line in enumerate(b.get("text", "").split("\n")):
+                s = line.strip()
+                if 2 <= len(s) <= 40 and not s.isdigit() \
+                        and not re.fullmatch(r"[0-9۰-۹.,،]+", s):
+                    occurrences.setdefault(s, []).append(
+                        (page["page"], b, li))
+    dropped = 0
+    for s, occ in occurrences.items():
+        pages = {p for p, _b, _li in occ}
+        if len(pages) < 4:
+            continue
+        for _pno, b, _li in occ:
+            lines = b["text"].split("\n")
+            if s in [ln.strip() for ln in lines]:
+                lines = [ln for ln in lines if ln.strip() != s]
+                b["text"] = "\n".join(lines)
+                dropped += 1
+                if "lines" in b:
+                    b["lines"] = [ln for ln in b["lines"]
+                                  if ln["text"].strip() != s]
+        # drop blocks emptied by the filter
+        for page in result["pages"]:
+            page["blocks"] = [b for b in page["blocks"]
+                              if not (b.get("type") in ("text", "heading")
+                                      and not b.get("text", "").strip())]
+    return dropped
+
+
+def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
+    """Extract a PDF into the v1 JSON structure. out_dir holds images/."""
+    images_dir = out_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    doc = pymupdf.open(path)
+    n_pages = len(doc)
+    if n_pages > 500:
+        raise ValueError("PDF has more than 500 pages (limit 500)")
+
+    # --- global pass: collect every soft-mask xref so masks are never emitted
+    smask_xrefs: set[int] = set()
+    for pno in range(n_pages):
+        for img in doc[pno].get_images(full=True):
+            if img[1]:
+                smask_xrefs.add(img[1])
+
+    # --- tables are computed per 10-page chunk inside the page loop
+    # (see _tables_for_chunk): one pdfplumber open over the whole book
+    # grows RSS by ~240 MB and OOMs a 1 GB container.
+    tables_by_page: dict[int, list[dict]] = {}
+    tables_chunk_start = -1
 
     images: list[dict] = []
     by_xref: dict[int, dict] = {}
@@ -547,11 +1133,19 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
     total_tables = 0
     skipped_masks = 0
     skipped_tiny = 0
+    skipped_logos = 0
+    warnings: list[str] = []
 
     for pno in range(n_pages):
         page = doc[pno]
         page_no = pno + 1
         blocks: list[dict] = []
+        page_ocr: dict | None = None
+
+        # tables for this chunk of pages (fresh pdfplumber open, see above)
+        if pno - tables_chunk_start >= TABLE_CHUNK_PAGES or tables_chunk_start < 0:
+            tables_by_page = _tables_for_chunk(path, pno, TABLE_CHUNK_PAGES)
+            tables_chunk_start = pno
 
         # --- embedded raster images, original bytes, deduped by xref
         for img in page.get_images(full=True):
@@ -577,6 +1171,9 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
                 blocks.append({"type": "image", "image_id": rec["id"],
                                "bbox": bbox, "width": rec["width"], "height": rec["height"]})
                 continue
+            # scanner-logo check needs the rendered size: a small graphic
+            # blown up far beyond its pixels is branding, not content.
+            # (Checked again after the record exists, once bytes are known.)
             try:
                 info = doc.extract_image(xref)
             except Exception:
@@ -586,6 +1183,11 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
             ext = (info.get("ext") or "").lower()
             data: bytes = info.get("image") or b""
             if not data:
+                continue
+            if bbox and is_logo_like_image(
+                    info["width"], info["height"],
+                    bbox[2] - bbox[0], bbox[3] - bbox[1], len(data)):
+                skipped_logos += 1
                 continue
             img_counter[0] += 1
             image_id = f"img_{img_counter[0]:03d}"
@@ -640,11 +1242,25 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
         # --- text (or OCR when the page is effectively empty)
         lines, body_size, char_lines = _lines_of_page(page, table_bboxes)
         plain = " ".join(ln["text"] for ln in lines)
+        page_fa = sum(len(ARABIC_LETTER.findall(ln["text"])) for ln in lines)
+        page_lat = sum(len(re.findall(r"[A-Za-z]", ln["text"])) for ln in lines)
         if len(plain.strip()) < OCR_MIN_CHARS:
-            ocr_blocks = _ocr_page(page)
+            ocr_blocks, render, ocr_status, ocr_words, ocr_plausible = _ocr_page(
+                page, images_dir, img_counter)
+            embedded = sum(1 for b in blocks if b.get("type") == "image")
+            if ocr_status == "ok" and embedded > 0 and ocr_plausible < 0.4:
+                # a diagram/map/photo page: tesseract read the graphics
+                # as letters (plausible fraction ~0.2, real text ~1.0).
+                # The images ARE the content — drop the OCR noise
+                # instead of showing it as text, and say so in the
+                # per-page status (no notice block: the page is not
+                # empty, it is a picture).
+                ocr_blocks = []
+                ocr_words = 0
+                ocr_status = "skipped"
+            page_ocr = {"status": ocr_status, "words": ocr_words}
             blocks.extend(ocr_blocks)
             total_words += sum(count_words(b["text"]) for b in ocr_blocks)
-            render = _save_ocr_render(page, images_dir, img_counter)
             if render:
                 render["page"] = page_no
                 render["pages"] = [page_no]
@@ -654,9 +1270,20 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
                                         round(page.rect.height, 1)],
                                "width": render["width"], "height": render["height"],
                                "source": "ocr-render"})
+            if ocr_status == "empty":
+                # never silently image-only: say so on the page itself
+                warnings.append(f"صفحهٔ {page_no}: متنی استخراج نشد")
+                blocks.append({
+                    "type": "text",
+                    "text": "متن این صفحه استخراج نشد.",
+                    "bbox": [40, 40, round(page.rect.width, 1) - 40, 70],
+                    "lang": "fa", "ocr": True, "notice": True,
+                    "style": make_style(font_size=13, align="center"),
+                })
         else:
             text_blocks = [ln for ln in lines if not _inside_table(ln["bbox"], table_bboxes)]
-            grouped = _group_lines(text_blocks, body_size)
+            grouped = _group_lines(text_blocks, body_size,
+                                   "fa" if page_fa >= page_lat else "en")
             blocks.extend(grouped)
             total_words += sum(count_words(b["text"]) for b in grouped if "text" in b)
 
@@ -674,15 +1301,19 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
             flat = " ".join(c for r in rows for c in r)
             if len(ARABIC_LETTER.findall(flat)) > len(re.findall(r"[A-Za-z]", flat)):
                 rows = [list(reversed(r)) for r in rows]
+            # digits in cells follow the table's language
+            if ARABIC_LETTER.search(flat) or re.search(r"[A-Za-z]", flat):
+                table_lang = detect_lang(flat)
+            else:
+                table_lang = "fa" if page_fa >= page_lat else "en"
+            rows = [[normalize_digits(c, table_lang) for c in r] for r in rows]
             total_tables += 1
             blocks.append({"type": "table", "rows": rows,
                            "bbox": [round(v, 1) for v in t["bbox"]]})
 
-        # order blocks top-to-bottom, then left-to-right
-        def sort_key(b: dict):
-            bb = b.get("bbox") or [0, 0, 0, 0]
-            return (bb[1], bb[0])
-        blocks.sort(key=sort_key)
+        # order blocks in reading order (top-to-bottom; right-to-left
+        # within a row band on RTL pages, left-to-right on Latin pages)
+        blocks = _sort_blocks_reading_order(blocks)
         # paragraph spacing from the gaps to the neighbouring blocks
         prev_bottom: float | None = None
         for i, b in enumerate(blocks):
@@ -695,16 +1326,24 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
                 b["style"]["space_after"] = round(sa, 1)
             if bb:
                 prev_bottom = bb[3] if prev_bottom is None else max(prev_bottom, bb[3])
-        pages.append({"page": page_no, "blocks": blocks})
+        page_entry: dict = {"page": page_no, "blocks": blocks}
+        if page_ocr is not None:
+            page_entry["ocr"] = page_ocr
+        pages.append(page_entry)
         if progress_cb:
             progress_cb(page_no, n_pages)
 
     doc.close()
-    return {
+    result = {
         "filename": path.name, "filetype": "pdf", "pages": pages,
         "images": images,
         "stats": {"pages": n_pages, "words": total_words,
                   "images": len(images), "tables": total_tables,
                   "images_skipped_masks": skipped_masks,
-                  "images_skipped_tiny": skipped_tiny},
+                  "images_skipped_tiny": skipped_tiny,
+                  "images_skipped_logos": skipped_logos},
     }
+    if warnings:
+        result["warnings"] = warnings
+    _drop_repeated_margin_lines(result)
+    return result

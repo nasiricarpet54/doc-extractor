@@ -59,7 +59,10 @@ def _block_html(b: dict, page_no: int, img_by_id: dict) -> str:
         level = max(1, min(3, int(b.get("level") or 1)))
         return f"<h{level}{attr}>{_esc(b.get('text', ''))}</h{level}>"
     if t == "text":
-        ocr = " <span class=\"ocr-badge\">OCR</span>" if b.get("ocr") else ""
+        if b.get("notice"):
+            # a page that yielded no text: a clear Persian notice, not
+            # a bare image (OCR provenance stays in the JSON only)
+            return (f"<p class=\"notice\">{_esc(b.get('text', ''))}</p>")
         lines = b.get("lines")
         if lines:
             # per-line styles: each line is its own visual line, mirroring
@@ -68,9 +71,9 @@ def _block_html(b: dict, page_no: int, img_by_id: dict) -> str:
                 f"<span class=\"line\" style=\"{_style_css(ln.get('style') or {}, block=False)}\">"
                 f"{_esc(ln.get('text', ''))}</span>"
                 for ln in lines)
-            return f"<div class=\"para\"{attr}>{spans}{ocr}</div>"
+            return f"<div class=\"para\"{attr}>{spans}</div>"
         text = _esc(b.get("text", "")).replace("\n", "<br>")
-        return f"<p{attr}>{text}{ocr}</p>"
+        return f"<p{attr}>{text}</p>"
     if t == "table":
         rows = b.get("rows") or []
         if not rows:
@@ -158,7 +161,8 @@ def render_book_html(result: dict) -> str:
   table {{ border-collapse:collapse; width:100%; font-size:14px; line-height:1.8; }}
   th, td {{ border:1px solid #ccc; padding:6px 10px; text-align:right; }}
   th {{ background:#f0ede6; }}
-  .ocr-badge {{ font-size:11px; background:#fdf3d8; color:#92400e; border-radius:10px; padding:1px 8px; }}
+  .notice {{ background:#fef3c7; border:1px solid #f59e0b; color:#92400e; border-radius:10px;
+            padding:14px 18px; text-align:center; font-weight:700; }}
   .muted {{ color:var(--muted); }}
 </style>
 </head>
