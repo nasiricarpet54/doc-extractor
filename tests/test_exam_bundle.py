@@ -229,6 +229,51 @@ def test_split_fasl_fallback_when_no_toc():
     assert chapters[1]["start_page"] == 4
 
 
+def test_split_fasl_fallback_c405_bare_headings_and_table_cell():
+    """C405 (ریاضی چهارم): bare «فصل ۱» body headings (5 chars, so the
+    old len(head) > 5 check missed them), فصل ۴ only as a table cell,
+    and titled فصل headings on the contents page (which must supply
+    titles, never start pages)."""
+    result = {
+        "filename": "C405.pdf",
+        "stats": {"pages": 160, "words": 100, "images": 0, "tables": 1},
+        "images": [],
+        "pages": [
+            _page(6, [
+                _tb("فصل ۱ اعداد و الگوها", "heading"),
+                _tb("فصل ۲ کسر", "heading"),
+                _tb("فصل ۳ ضرب و تقسیم", "heading"),
+                _tb("فصل ۴ اندازه‌گیری", "heading"),
+                _tb("فصل ۵ عدد مخلوط و عدد اعشاری", "heading"),
+                _tb("فصل ۶ شکل‌های هندسی", "heading"),
+                _tb("فصل ۷ آمار و احتمال", "heading"),
+            ]),
+            _page(7, [_tb("فصل ۱", "heading"), _tb("متن فصل یک.")]),
+            _page(29, [_tb("فصل ۲", "heading")]),
+            _page(51, [_tb("فصل ۳", "heading")]),
+            _page(81, [{"type": "table", "rows": [
+                ["فصل ۴\nاندازه گیری"], ["فصل ۴"], ["اندازه گیری"],
+            ]}]),
+            _page(103, [_tb("فصل ۵", "heading")]),
+            _page(125, [_tb("فصل ۶", "heading")]),
+            _page(147, [_tb("فصل ۷", "heading")]),
+            _page(160, [_tb("پایان.")]),
+        ],
+    }
+    bundle = split_into_chapters(result, "چهارم", "ریاضی")
+    assert bundle["method"] == "fasl"
+    chapters = bundle["chapters"]
+    assert len(chapters) == 7
+    assert [c["start_page"] for c in chapters] == [7, 29, 51, 81, 103, 125, 147]
+    assert [c["end_page"] for c in chapters] == [28, 50, 80, 102, 124, 146, 160]
+    assert chapters[0]["title"] == "فصل ۱ اعداد و الگوها"
+    assert chapters[1]["title"] == "فصل ۲ کسر"
+    assert chapters[3]["title"] == "فصل ۴ اندازه گیری"
+    assert chapters[6]["title"] == "فصل ۷ آمار و احتمال"
+    assert chapters[0]["filename"] == "چهارم ریاضی فصل ۱ اعداد و الگوها.txt"
+    assert chapters[3]["filename"] == "چهارم ریاضی فصل ۴ اندازه گیری.txt"
+
+
 def test_build_bundle_writes_zip_manifest_readme(tmp_path):
     result = _synthetic_result()
     job_dir = _fake_job_dir(tmp_path, result)

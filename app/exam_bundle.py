@@ -150,6 +150,33 @@ def _digit_candidates(digit_str: str) -> set[int]:
 # table of contents
 # --------------------------------------------------------------------------
 
+_FASL_HEAD_RE = re.compile(r"^فصل\s+(\S+)(?:\s+(.*))?$")
+
+
+def _fasl_token(text: str) -> tuple[str, str, str] | None:
+    """Parse a «فصل ...» heading (normalized text).
+
+    Returns (key, token, title): key is the canonical chapter number
+    (latin digits, or the normalized ordinal word), token is the number
+    as written, title is the trailing title ("" when the heading is a
+    bare «فصل ۱»). Returns None when the text is not a فصل heading —
+    e.g. «فصل» alone, or «فصل‌های کتاب» (ZWNJ becomes a space under
+    _norm, so its token is not a number/ordinal).
+    """
+    m = _FASL_HEAD_RE.match(_norm(text))
+    if not m:
+        return None
+    token, title = m.group(1), (m.group(2) or "").strip()
+    lat = _latin_digits(token)
+    if lat:
+        key = lat
+    elif _norm_ordinal(token) in _ORDINAL_SET:
+        key = _norm_ordinal(token)
+    else:
+        return None
+    return key, token, title
+
+
 def _parse_toc_line(line: str) -> dict | None:
     """One TOC line: «درس اوّل: همسایه‌ی ما ..... ۱۲» (the page number may
     sit before or after the dot leaders). Returns ordinal/title/digits."""
@@ -202,8 +229,7 @@ def parse_toc_lessons(result: dict) -> tuple[list[dict], set[int]]:
             if not text:
                 continue
             if block.get("type") == "heading":
-                head = _norm(text)
-                if head.startswith("فصل") and len(head) > 5:
+                if _fasl_token(text):
                     current_fasl = _plain(text)
                     found_any = True
                     continue
@@ -364,27 +390,72 @@ def _chapter_filename(grade: str, subject: str, ordinal: str,
 
 def _split_by_fasl(result: dict, grade: str, subject: str) -> list[dict]:
     """Fallback when the book has no usable contents list: split on «فصل»
-    headings found in the body."""
-    starts: list[tuple[int, str]] = []
+    headings found in the body.
+
+    Chapter starts are bare «فصل N» headings — and table cells holding
+    one (some books set the chapter opener as a table, e.g. C405
+    «ریاضی چهارم» whose «فصل ۴» lives in a table cell on p81). Titled
+    «فصل N ...» headings (the contents page) only supply the chapter
+    title for the matching number, never a start page; a titled فصل
+    line in a plain text block counts for the title too (C405 lists
+    «فصل ۵» as text, not a heading), provided its title is short.
+    When no bare starts exist at all, titled فصل headings are used as
+    starts instead (older books whose body headings carry their title).
+    """
+    titles: dict[str, str] = {}
+    bare: list[tuple[int, str, str]] = []      # (page, key, token)
+    titled: list[tuple[int, str, str, str]] = []  # (page, key, token, title)
     for page in result.get("pages", []):
         for block in page.get("blocks", []):
-            if block.get("type") != "heading":
-                continue
-            head = _norm(block.get("text", ""))
-            if head.startswith("فصل") and len(head) > 5:
-                starts.append((page["page"], _plain(block["text"])))
-    # dedupe consecutive same-page repeats, keep order
-    deduped: list[tuple[int, str]] = []
-    for page_no, label in starts:
-        if deduped and deduped[-1][0] == page_no:
+            btype = block.get("type")
+            if btype == "heading":
+                parsed = _fasl_token(block.get("text", ""))
+                if not parsed:
+                    continue
+                key, token, title = parsed
+                if title:
+                    titles.setdefault(key, title)
+                    titled.append((page["page"], key, token, title))
+                else:
+                    bare.append((page["page"], key, token))
+            elif btype == "text":
+                # Titled فصل lines on the contents page are sometimes
+                # plain text, not headings (C405 «فصل ۵»). Short titles
+                # only, so body sentences never qualify; earliest wins.
+                first = (block.get("text", "") or "").split("\n")[0].strip()
+                parsed = _fasl_token(first)
+                if parsed and parsed[2] and len(parsed[2].split()) <= 6:
+                    titles.setdefault(parsed[0], parsed[2])
+            elif btype == "table":
+                for row in block.get("rows") or []:
+                    for cell in row:
+                        first = (cell or "").split("\n")[0].strip()
+                        parsed = _fasl_token(first)
+                        if parsed and not parsed[2]:
+                            bare.append((page["page"], parsed[0], parsed[1]))
+    if len(bare) >= 2:
+        starts: list[tuple[int, str, str, str]] = [
+            (p, k, t, "") for (p, k, t) in bare]
+    elif titled:
+        starts = titled
+    else:
+        return []
+    # dedupe by (page, key), keep page order
+    seen: set[tuple[int, str]] = set()
+    deduped: list[tuple[int, str, str, str]] = []
+    for item in sorted(starts, key=lambda s: s[0]):
+        if (item[0], item[1]) in seen:
             continue
-        deduped.append((page_no, label))
+        seen.add((item[0], item[1]))
+        deduped.append(item)
     total = max((p["page"] for p in result.get("pages", [])), default=0)
     chapters = []
-    for i, (start, label) in enumerate(deduped):
+    for i, (start, key, token, own_title) in enumerate(deduped):
         end = deduped[i + 1][0] - 1 if i + 1 < len(deduped) else total
         if end < start:
             continue
+        title = own_title or titles.get(key, "")
+        label = _plain(f"فصل {token}" + (f" {title}" if title else ""))
         chapters.append({
             "index": len(chapters) + 1, "ordinal": "", "title": label,
             "fasl": label,
