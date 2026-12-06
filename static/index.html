@@ -61,6 +61,18 @@
       <input type="file" id="fileInput" accept=".pdf,.docx,.epub,.html,.htm,.txt,.md">
     </div>
     <div style="margin-top:14px">
+      <label style="cursor:pointer"><input type="checkbox" id="saveExam"> ذخیره در دیتابیس آزمون‌ساز (بانک سؤال)</label>
+      <div id="examFields" style="display:none;margin-top:10px">
+        <div style="display:flex;gap:8px">
+          <input id="gradeInput" placeholder="پایه — مثلاً چهارم"
+                 style="flex:1;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px;min-width:0">
+          <input id="subjectInput" placeholder="درس — مثلاً مطالعات اجتماعی"
+                 style="flex:1;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px;min-width:0">
+        </div>
+        <div class="muted" style="margin-top:6px">کتاب به فایل هر درس تقسیم و همراه تصاویر واقعی‌اش در یک بستهٔ آماده می‌شود. اگر خاموش باشد، فقط استخراج می‌شود و بعد از ۲ ساعت پاک می‌شود؛ چیزی جایی ذخیره نمی‌شود.</div>
+      </div>
+    </div>
+    <div style="margin-top:14px">
       <div class="muted" style="margin-bottom:6px">یا لینک فایل را بدهید:</div>
       <div style="display:flex; gap:8px">
         <input type="url" id="urlInput" dir="ltr" placeholder="https://example.com/book.pdf"
@@ -100,6 +112,16 @@
     <div id="preview"></div>
   </div>
 
+  <div class="card" id="examCard" style="display:none">
+    <h3 style="margin-top:0">بستهٔ آزمون‌ساز</h3>
+    <p class="muted" id="examInfo"></p>
+    <div id="examChapters" class="muted" style="max-height:180px;overflow:auto"></div>
+    <div style="margin-top:10px">
+      <button class="btn gold" id="dlExam">دانلود بستهٔ فصل‌ها (ZIP)</button>
+    </div>
+    <p class="muted">فایل‌های فصل را در پوشهٔ <code>02_Extracted_Chapters</code> درایو و تصاویر را در پوشهٔ <code>03_QuestionImages</code> بگذارید؛ نام هر فصل را با ستون «chapter» در نقشهٔ دروس مقابله کنید. راهنمای کامل داخل ZIP است (README_FA.txt).</p>
+  </div>
+
   <div class="card">
     <h3 style="margin-top:0">خروجی‌ها</h3>
     <p class="muted">
@@ -109,6 +131,7 @@
       <code>book.html</code> کل کتاب به‌صورت یک صفحهٔ وب زیبا، صفحه‌به‌صفحه با شمارهٔ واقعی هر صفحه؛
       <code>tables/*.csv</code> هر جدول یک فایل؛ <code>images/*</code> همهٔ تصاویر.
       برای استفاده در وب، اپ موبایل و برنامه‌ها، <code>extracted.json</code> منبع اصلی است.
+      وقتی گزینهٔ «ذخیره در دیتابیس آزمون‌ساز» روشن باشد، <code>exam-bundle.zip</code> هم ساخته می‌شود: فایل هر درس با نام دقیق، تصاویر واقعی همان درس و فهرست تصاویر.
     </p>
   </div>
 </main>
@@ -121,7 +144,23 @@ const statusEl = document.getElementById('status');
 const errorEl = document.getElementById('error');
 const resultCard = document.getElementById('resultCard');
 const preview = document.getElementById('preview');
-let jobId = null, result = null, currentTab = 'text';
+let jobId = null, result = null, currentTab = 'text', examInfo = null;
+
+const saveExamBox = document.getElementById('saveExam');
+saveExamBox.addEventListener('change', () => {
+  document.getElementById('examFields').style.display = saveExamBox.checked ? 'block' : 'none';
+});
+
+function examChoice() {
+  const on = saveExamBox.checked;
+  const grade = document.getElementById('gradeInput').value.trim();
+  const subject = document.getElementById('subjectInput').value.trim();
+  if (on && (!grade || !subject)) {
+    errorEl.textContent = 'برای ذخیره در آزمون‌ساز، پایه و درس را وارد کنید.';
+    return null;
+  }
+  return { save_to_exam: on, grade, subject };
+}
 
 drop.addEventListener('click', () => input.click());
 ['dragover','dragenter'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('drag'); }));
@@ -135,6 +174,8 @@ document.getElementById('urlInput').addEventListener('keydown', ev => { if (ev.k
 async function extractFromUrl() {
   const url = document.getElementById('urlInput').value.trim();
   if (!url) { errorEl.textContent = 'لینک را وارد کنید.'; return; }
+  const choice = examChoice();
+  if (!choice) return;
   errorEl.textContent = ''; resultCard.style.display = 'none';
   progressWrap.style.display = 'block'; barFill.style.width = '5%';
   statusEl.textContent = 'در حال دانلود لینک…';
@@ -142,7 +183,7 @@ async function extractFromUrl() {
   try {
     res = await fetch('/api/extract-url', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }) });
+      body: JSON.stringify({ url, ...choice }) });
   } catch (e) { errorEl.textContent = 'خطا در اتصال به سرور.'; progressWrap.style.display = 'none'; return; }
   if (!res.ok) {
     const j = await res.json().catch(() => ({}));
@@ -154,10 +195,14 @@ async function extractFromUrl() {
 }
 
 async function upload(file) {
+  const choice = examChoice();
+  if (!choice) return;
   errorEl.textContent = ''; resultCard.style.display = 'none';
   progressWrap.style.display = 'block'; barFill.style.width = '5%';
   statusEl.textContent = 'در حال آپلود ' + file.name + ' …';
   const fd = new FormData(); fd.append('file', file);
+  fd.append('save_to_exam', choice.save_to_exam ? 'true' : 'false');
+  fd.append('grade', choice.grade); fd.append('subject', choice.subject);
   let res;
   try { res = await fetch('/api/extract', { method: 'POST', body: fd }); }
   catch (e) { errorEl.textContent = 'خطا در اتصال به سرور.'; progressWrap.style.display = 'none'; return; }
@@ -171,15 +216,18 @@ async function upload(file) {
 }
 
 async function poll() {
+  let statusJson = null;
   while (true) {
     const res = await fetch('/api/jobs/' + jobId);
     const j = await res.json();
+    statusJson = j;
     if (j.status === 'error') { errorEl.textContent = 'خطا در استخراج: ' + (j.error || 'نامشخص'); progressWrap.style.display = 'none'; return; }
     barFill.style.width = Math.round((j.progress || 0) * 100) + '%';
     statusEl.textContent = j.status === 'done' ? 'تمام شد.' : 'در حال استخراج… ' + Math.round((j.progress || 0) * 100) + '٪';
     if (j.status === 'done') break;
     await new Promise(r => setTimeout(r, 1200));
   }
+  examInfo = statusJson ? statusJson.exam : null;
   const res = await fetch('/api/jobs/' + jobId + '/result');
   result = await res.json();
   showResult();
@@ -203,6 +251,29 @@ function showResult() {
   document.getElementById('dlTxt').onclick = () => window.open('/api/jobs/' + jobId + '/full.txt');
   document.getElementById('viewBook').onclick = () => window.open('/api/jobs/' + jobId + '/book.html', '_blank');
   renderTab();
+  showExam();
+}
+
+function showExam() {
+  const card = document.getElementById('examCard');
+  if (!examInfo) { card.style.display = 'none'; return; }
+  card.style.display = 'block';
+  const info = document.getElementById('examInfo');
+  const chapters = document.getElementById('examChapters');
+  const dlBtn = document.getElementById('dlExam');
+  if (examInfo.status === 'ready') {
+    info.classList.remove('err');
+    info.textContent = 'بستهٔ آزمون آماده است: ' + examInfo.chapters + ' فصل، '
+      + examInfo.images + ' تصویر واقعی. این بسته فقط ۲ ساعت روی سرور می‌ماند؛ همین حالا دانلودش کنید.';
+    chapters.innerHTML = (examInfo.chapter_files || []).map(esc).join('<br>');
+    dlBtn.style.display = '';
+    dlBtn.onclick = () => window.open('/api/jobs/' + jobId + '/exam-bundle');
+  } else {
+    info.textContent = 'بستهٔ آزمون ساخته نشد: ' + (examInfo.error || 'نامشخص');
+    info.classList.add('err');
+    chapters.textContent = '';
+    dlBtn.style.display = 'none';
+  }
 }
 
 document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {

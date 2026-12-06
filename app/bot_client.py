@@ -98,12 +98,16 @@ class ExtractorClient:
         await self.close()
 
     # -- submission ------------------------------------------------------
-    async def upload_file(self, filename: str, data: bytes) -> str:
+    async def upload_file(self, filename: str, data: bytes,
+                          save_to_exam: bool = False, grade: str = "",
+                          subject: str = "") -> str:
         """POST /api/extract -> job_id. Raises ExtractorError on failure."""
         try:
             resp = await self._client.post(
                 "/api/extract",
                 files={"file": (filename, data)},
+                data={"save_to_exam": "true" if save_to_exam else "false",
+                      "grade": grade, "subject": subject},
             )
         except httpx.HTTPError as exc:
             raise ExtractorError("ارتباط با سرور استخراج برقرار نشد. "
@@ -112,11 +116,14 @@ class ExtractorClient:
             raise ExtractorError(_api_error(resp))
         return resp.json()["job_id"]
 
-    async def extract_url(self, url: str) -> str:
+    async def extract_url(self, url: str, save_to_exam: bool = False,
+                          grade: str = "", subject: str = "") -> str:
         """POST /api/extract-url -> job_id. Raises ExtractorError on failure."""
         try:
-            resp = await self._client.post("/api/extract-url",
-                                           json={"url": url})
+            resp = await self._client.post(
+                "/api/extract-url",
+                json={"url": url, "save_to_exam": save_to_exam,
+                      "grade": grade, "subject": subject})
         except httpx.HTTPError as exc:
             raise ExtractorError("ارتباط با سرور استخراج برقرار نشد. "
                                  "لطفاً چند دقیقهٔ دیگر دوباره تلاش کنید.") from exc
@@ -197,12 +204,28 @@ class ExtractorClient:
             raise ExtractorError(_api_error(resp))
         return resp.content
 
+    async def download_exam_bundle(self, job_id: str) -> bytes | None:
+        """The per-chapter exam bundle ZIP. Returns None (404) when the job
+        was not saved for the exam system or the book could not be split."""
+        try:
+            resp = await self._client.get(f"/api/jobs/{job_id}/exam-bundle")
+        except httpx.HTTPError as exc:
+            raise ExtractorError("ارتباط با سرور استخراج برقرار نشد.") from exc
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise ExtractorError(_api_error(resp))
+        return resp.content
+
     # -- links -----------------------------------------------------------
     def book_url(self, job_id: str) -> str:
         return f"{self.base_url}/api/jobs/{job_id}/book.html"
 
     def download_url(self, job_id: str) -> str:
         return f"{self.base_url}/api/jobs/{job_id}/download"
+
+    def exam_bundle_url(self, job_id: str) -> str:
+        return f"{self.base_url}/api/jobs/{job_id}/exam-bundle"
 
 
 def _api_error(resp: httpx.Response) -> str:

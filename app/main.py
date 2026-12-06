@@ -12,6 +12,13 @@ job.json with the job's status). On startup the jobs registry is
 rebuilt from those folders, so a job created before a restart still
 answers its status and download afterwards. Jobs are auto-deleted
 after 2 hours. No DB, no auth (public demo).
+
+Exam save (opt-in, per file, default off): with save_to_exam the job
+also builds exam-bundle.zip — the book split into per-lesson chapter
+files named «{grade} {subject} {lesson}.txt» plus the lessons' real
+images and an image manifest — ready to drop into the exam system's
+Google Drive folders (02_Extracted_Chapters / 03_QuestionImages).
+Without it, nothing is saved anywhere: extract, download, delete.
 """
 
 from __future__ import annotations
@@ -19,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import logging
 import os
 import shutil
 import threading
@@ -27,11 +35,12 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.extract import SUPPORTED, extract_file
 from app.fetch_url import UrlFetchError, fetch_url_to_file
 from app.render_book import write_book_html
@@ -71,6 +80,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Doc Extractor", version="1.0.0", lifespan=lifespan)
+
+logger = logging.getLogger("doc_extractor")
 
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
@@ -128,6 +139,10 @@ def _rehydrate_job(job_id: str) -> dict | None:
                           "لطفاً فایل را دوباره بارگذاری کنید."}
     else:
         return None
+    # exam-save choice survives a restart like the rest of the job meta
+    for key in ("save_to_exam", "grade", "subject", "exam"):
+        if key in meta:
+            entry[key] = meta[key]
     with jobs_lock:
         jobs[job_id] = entry
     _save_job_meta(job_id)
@@ -261,13 +276,32 @@ def _run_extraction(job_id: str, filename: str, input_path: Path):
             result["filename"] = filename
             _write_outputs(job_id, result)
             _build_zip(job_id)
+            job = _get_job(job_id) or {}
+            if job.get("save_to_exam"):
+                # Exam bundle failure must not fail the extraction itself:
+                # the user still gets every normal output, plus a clear
+                # Persian reason why no chapter bundle was produced.
+                try:
+                    exam = build_exam_bundle(
+                        out_dir, result, job.get("grade", ""),
+                        job.get("subject", ""))
+                except ExamBundleError as exc:
+                    exam = {"status": "error", "error": str(exc)}
+                except Exception:  # noqa: BLE001
+                    logger.exception("exam bundle failed for job %s", job_id)
+                    exam = {"status": "error",
+                            "error": "ساخت بستهٔ آزمون ناموفق بود؛ استخراج "
+                                     "کامل است و می‌توانید دوباره تلاش کنید."}
+                _set(job_id, exam=exam)
             _set(job_id, status="done", progress=1.0)
         except Exception as exc:  # noqa: BLE001
             _set(job_id, status="error", error=str(exc))
 
 
 def _start_job(filename: str, input_path: Path,
-               background_tasks: BackgroundTasks) -> str:
+               background_tasks: BackgroundTasks,
+               save_to_exam: bool = False, grade: str = "",
+               subject: str = "") -> str:
     """Create a job for an already-saved input file and start extraction.
 
     The job id is the input file's parent directory name, so the caller
@@ -277,7 +311,9 @@ def _start_job(filename: str, input_path: Path,
     with jobs_lock:
         jobs[job_id] = {"job_id": job_id, "filename": filename,
                         "status": "queued", "progress": 0.0,
-                        "created_at": time.time()}
+                        "created_at": time.time(),
+                        "save_to_exam": save_to_exam,
+                        "grade": grade, "subject": subject}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_extraction, job_id, filename, input_path)
     return job_id
@@ -285,15 +321,30 @@ def _start_job(filename: str, input_path: Path,
 
 class UrlRequest(BaseModel):
     url: str
+    save_to_exam: bool = False
+    grade: str = ""
+    subject: str = ""
+
+
+def _require_exam_fields(save_to_exam: bool, grade: str, subject: str):
+    """Saving into the exam database needs grade + subject (they name the
+    chapter files); refuse early instead of extracting first."""
+    if save_to_exam and (not grade.strip() or not subject.strip()):
+        raise HTTPException(400, "برای ذخیره در آزمون‌ساز، پایه و درس را "
+                                 "وارد کنید.")
 
 
 @app.post("/api/extract")
 async def extract_endpoint(background_tasks: BackgroundTasks,
-                           file: UploadFile = File(...)):
+                           file: UploadFile = File(...),
+                           save_to_exam: bool = Form(False),
+                           grade: str = Form(""),
+                           subject: str = Form("")):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in SUPPORTED:
         raise HTTPException(400, f"Unsupported file type: {ext or '(none)'} — "
                                  f"supported: {', '.join(SUPPORTED)}")
+    _require_exam_fields(save_to_exam, grade, subject)
     data = await file.read()
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "File is larger than 100 MB")
@@ -302,7 +353,8 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
     d.mkdir(parents=True, exist_ok=True)
     input_path = d / ("input" + ext)
     input_path.write_bytes(data)
-    _start_job(file.filename, input_path, background_tasks)
+    _start_job(file.filename, input_path, background_tasks,
+               save_to_exam, grade.strip(), subject.strip())
     return {"job_id": job_id}
 
 
@@ -316,6 +368,8 @@ async def extract_url_endpoint(payload: UrlRequest,
     job_id = uuid.uuid4().hex[:12]
     d = _job_dir(job_id)
     d.mkdir(parents=True, exist_ok=True)
+    _require_exam_fields(payload.save_to_exam, payload.grade,
+                         payload.subject)
     try:
         downloaded, filename = await asyncio.to_thread(
             fetch_url_to_file, payload.url, d)
@@ -329,7 +383,9 @@ async def extract_url_endpoint(payload: UrlRequest,
                                  "PDF ،DOCX ،EPUB ،HTML ،TXT ،MD.")
     input_path = d / ("input" + ext)
     downloaded.replace(input_path)
-    _start_job(filename, input_path, background_tasks)
+    _start_job(filename, input_path, background_tasks,
+               payload.save_to_exam, payload.grade.strip(),
+               payload.subject.strip())
     return {"job_id": job_id}
 
 
@@ -340,7 +396,9 @@ async def job_status(job_id: str):
         raise HTTPException(404, "کاری با این شناسه یافت نشد.")
     return {"job_id": job_id, "filename": job["filename"],
             "status": job["status"], "progress": job["progress"],
-            "error": job.get("error")}
+            "error": job.get("error"),
+            "save_to_exam": job.get("save_to_exam", False),
+            "exam": job.get("exam")}
 
 
 @app.get("/api/jobs/{job_id}/result")
@@ -403,6 +461,31 @@ async def job_document_docx(job_id: str):
         p, media_type="application/vnd.openxmlformats-officedocument."
                       "wordprocessingml.document",
         filename=f"{Path(job['filename']).stem}.docx")
+
+
+@app.get("/api/jobs/{job_id}/exam-bundle")
+async def job_exam_bundle(job_id: str):
+    """The per-chapter exam bundle (ZIP) — only when the job was started
+    with save_to_exam and the book could be split into chapters."""
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+    if job["status"] != "done":
+        raise HTTPException(409, f"Job is {job['status']}")
+    p = _job_dir(job_id) / "exam-bundle.zip"
+    if not p.exists():
+        raise HTTPException(404, "بستهٔ آزمون برای این کار ساخته نشده است.")
+    stem = Path(job["filename"]).stem
+    return FileResponse(p, media_type="application/zip",
+                        filename=f"{stem}-exam-bundle.zip")
+
+
+@app.get("/api/jobs/{job_id}/exam-manifest")
+async def job_exam_manifest(job_id: str):
+    p = _job_dir(job_id) / "exam-manifest.json"
+    if not p.exists():
+        raise HTTPException(404, "بستهٔ آزمون برای این کار ساخته نشده است.")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
 @app.get("/api/jobs/{job_id}/full.txt")

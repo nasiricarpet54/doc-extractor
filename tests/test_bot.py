@@ -14,16 +14,18 @@ import json
 import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from app.bot import (
+    EXAM_ASK,
     NOT_A_FILE,
     TOO_BIG_RECEIVE,
     UNSUPPORTED_TYPE,
     on_callback,
     on_document,
+    on_exam_choice,
     on_text,
 )
 from app.bot_client import (
@@ -299,6 +301,7 @@ class FakeDoc:
     def __init__(self, file_name, file_size):
         self.file_name = file_name
         self.file_size = file_size
+        self.file_id = "file-1"
         self.download_called = False
 
     async def get_file(self):
@@ -310,8 +313,9 @@ class FakeDoc:
 
 
 class FakeQuery:
-    def __init__(self, data):
+    def __init__(self, data, message=None):
         self.data = data
+        self.message = message
         self.answers: list[tuple] = []
 
     async def answer(self, text=None, show_alert=False):
@@ -328,6 +332,7 @@ class FakeUpdate:
 class FakeContext:
     def __init__(self, client):
         self.bot_data = {"client": client}
+        self.user_data = {}
 
 
 def test_document_too_big_replies_limit_and_skips_api():
@@ -355,6 +360,7 @@ def test_text_not_url_replies_hint():
 
 
 def test_text_url_routes_to_extract_and_delivers_summary():
+    """URL -> bot asks (exam save?) -> user taps «no» -> extract only."""
     async def _run():
         mock = AsyncMock()
         mock.extract_url.return_value = "job1"
@@ -362,14 +368,23 @@ def test_text_url_routes_to_extract_and_delivers_summary():
         mock.get_result.return_value = RESULT
         mock.download_zip.return_value = ZIP_BYTES
         mock.download_docx.return_value = None
-        mock.book_url.return_value = "http://x/api/jobs/job1/book.html"
+        # book_url is sync on the real client; an AsyncMock would leave a
+        # never-awaited coroutine behind.
+        mock.book_url = MagicMock(
+            return_value="http://x/api/jobs/job1/book.html")
         mock.download_url.return_value = "http://x/api/jobs/job1/download"
 
         msg = FakeMessage(text="https://example.com/book.pdf")
         chat = FakeChat()
         update = FakeUpdate(message=msg, chat=chat)
-        await on_text(update, FakeContext(mock))
-        # The handler spawns one asyncio task; let it finish.
+        ctx = FakeContext(mock)
+        await on_text(update, ctx)
+        assert msg.replies == [EXAM_ASK]
+        mock.extract_url.assert_not_awaited()
+        # user taps «فقط استخراج شود» on the question message
+        query = FakeQuery("exam:no", message=msg.status_msg)
+        await on_exam_choice(FakeUpdate(chat=chat, query=query), ctx)
+        # The handler runs the job inline; let any spawned task finish.
         for _ in range(50):
             pending = [t for t in asyncio.all_tasks()
                        if t is not asyncio.current_task()]
@@ -378,7 +393,7 @@ def test_text_url_routes_to_extract_and_delivers_summary():
             await asyncio.gather(*pending)
             await asyncio.sleep(0)
         mock.extract_url.assert_awaited_once_with(
-            "https://example.com/book.pdf")
+            "https://example.com/book.pdf", False, "", "")
         assert any("۱۲۰" in e and "صفحه" in e
                    for e in msg.status_msg.edits), msg.status_msg.edits
         sent_names = {name for name, _ in chat.documents}
