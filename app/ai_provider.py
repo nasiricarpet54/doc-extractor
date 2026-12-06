@@ -19,12 +19,15 @@ Providers
 
 Keys
 ----
-Server keys come ONLY from environment variables (``GEMINI_API_KEY``,
-``OPENAI_API_KEY``, ``DEEPSEEK_API_KEY``, ``CUSTOM_AI_*``). A key supplied
-for one extraction — a custom provider's key, or a preset provider's key
-typed into the web panel — lives only in memory for that job: it is
-never written to disk, job.json, or logs, and the bot never asks for one
-(the bot only picks among the server-configured providers).
+Server keys come from environment variables (``GEMINI_API_KEY``,
+``OPENAI_API_KEY``, ``DEEPSEEK_API_KEY``, ``CUSTOM_AI_*``) — or from a
+key saved once through the web panel (``save_key``), which lives in a
+``ai_keys.json`` file on the server (mode 0600, never served, never
+returned by any API, never written to job.json or logs). An env key
+always wins over a saved one. A key supplied for one extraction only —
+a custom provider's key, or a preset key typed without saving — lives
+only in memory for that job. The bot never asks for a key (it only
+picks among the server-configured providers).
 
 ``complete()`` is the single entry point: one chat call, JSON output,
 up to 2 retries on 429/503/5xx or network errors (1s, then 3s). Any
@@ -39,6 +42,7 @@ import logging
 import os
 import time
 import urllib.error
+from pathlib import Path
 from urllib.request import Request, urlopen
 from dataclasses import dataclass
 
@@ -49,9 +53,12 @@ __all__ = [
     "Provider",
     "configured_providers",
     "default_provider",
+    "delete_saved_key",
     "list_providers",
     "list_all_providers",
     "resolve_provider",
+    "save_key",
+    "saved_keys",
     "complete",
 ]
 
@@ -85,6 +92,84 @@ LABELS = {
 RETRY_DELAYS = (1.0, 3.0)
 
 
+def keys_file() -> Path:
+    """Where panel-saved keys live (overridable for tests)."""
+    override = os.environ.get("AI_KEYS_FILE", "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parent.parent / "ai_keys.json"
+
+
+def saved_keys() -> dict:
+    """Panel-saved keys {provider_id: key}, or {} when none exist.
+
+    Only preset ids are kept; a missing or unreadable file means no
+    saved keys. The values are secrets: callers must never log or
+    return them."""
+    try:
+        data = json.loads(keys_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {pid: key for pid, key in data.items()
+            if pid in PRESET_ENDPOINTS and isinstance(key, str) and key}
+
+
+def save_key(provider_id: str, api_key: str) -> None:
+    """Save one preset provider's key on the server (panel: enter once).
+
+    Only presets (gemini/openai/deepseek) are savable — a custom
+    provider needs its base URL and model on every extraction. The
+    file is written atomically with mode 0600 and is never served.
+    Raises ValueError for an unknown provider or an empty key."""
+    provider_id = (provider_id or "").strip()
+    api_key = (api_key or "").strip()
+    if provider_id not in PRESET_ENDPOINTS:
+        raise ValueError(f"unknown provider: {provider_id}")
+    if not api_key:
+        raise ValueError("empty key")
+    path = keys_file()
+    keys = saved_keys()
+    keys[provider_id] = api_key
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(keys, ensure_ascii=False),
+                   encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def delete_saved_key(provider_id: str) -> bool:
+    """Remove a panel-saved key. Returns True when one was removed.
+
+    An env key is untouched: deleting the saved key only falls back to
+    the env key (or to no key)."""
+    provider_id = (provider_id or "").strip()
+    keys = saved_keys()
+    if provider_id not in keys:
+        return False
+    del keys[provider_id]
+    path = keys_file()
+    if keys:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(keys, ensure_ascii=False),
+                       encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    else:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return True
+
+
 class AIProviderError(Exception):
     """The AI call failed (message is safe to log: never holds a key)."""
 
@@ -109,6 +194,9 @@ class Provider:
 def _preset(provider_id: str, env_key: str, base_url: str,
             transport: str) -> Provider | None:
     key = os.environ.get(env_key, "").strip()
+    if not key:
+        # a key saved once through the web panel
+        key = saved_keys().get(provider_id, "")
     if not key:
         return None
     model = os.environ.get(f"{provider_id.upper()}_MODEL", "").strip() \
@@ -162,12 +250,15 @@ def list_all_providers() -> list[dict]:
     server key works when the user types its key for that one
     extraction (in-memory only, never stored)."""
     configured = {p.id for p in configured_providers()}
+    saved = set(saved_keys())
     out = []
     for provider_id in ("gemini", "openai", "deepseek"):
         out.append({"id": provider_id, "label": LABELS[provider_id],
-                    "configured": provider_id in configured})
+                    "configured": provider_id in configured,
+                    "saved": provider_id in saved})
     out.append({"id": "custom", "label": LABELS["custom"],
-                "configured": "custom" in configured})
+                "configured": "custom" in configured,
+                "saved": False})
     return out
 
 

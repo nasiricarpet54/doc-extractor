@@ -226,6 +226,46 @@ def test_ai_providers_lists_all_presets(monkeypatch, isolated_jobs):
     assert "key-one" not in r.text
 
 
+def test_save_ai_key_endpoint(tmp_path, monkeypatch, isolated_jobs):
+    monkeypatch.setenv("AI_KEYS_FILE", str(tmp_path / "keys.json"))
+    for var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    with TestClient(app) as client:
+        r = client.post("/api/ai-keys", json={
+            "provider": "gemini", "api_key": "sk-saved-123"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"provider": "gemini", "saved": True}
+        # the key is never echoed back anywhere
+        assert "sk-saved-123" not in r.text
+        body = client.get("/api/ai-providers").json()
+        by_id = {p["id"]: p for p in body["all_providers"]}
+        assert by_id["gemini"]["configured"] is True
+        assert by_id["gemini"]["saved"] is True
+        assert "sk-saved-123" not in json.dumps(body)
+        assert body["providers"][0]["id"] == "gemini"  # bot sees it too
+        # delete it again
+        r = client.delete("/api/ai-keys/gemini")
+        assert r.json() == {"provider": "gemini", "deleted": True}
+        body = client.get("/api/ai-providers").json()
+        by_id = {p["id"]: p for p in body["all_providers"]}
+        assert by_id["gemini"]["configured"] is False
+        assert by_id["gemini"]["saved"] is False
+        r = client.delete("/api/ai-keys/gemini")
+        assert r.json()["deleted"] is False
+
+
+def test_save_ai_key_rejects_bad_provider(tmp_path, monkeypatch,
+                                         isolated_jobs):
+    monkeypatch.setenv("AI_KEYS_FILE", str(tmp_path / "keys.json"))
+    with TestClient(app) as client:
+        r = client.post("/api/ai-keys", json={
+            "provider": "custom", "api_key": "k"})
+        assert r.status_code == 400
+        r = client.post("/api/ai-keys", json={
+            "provider": "gemini", "api_key": ""})
+        assert r.status_code == 400
+
+
 def test_generation_failure_never_fails_extraction(isolated_jobs,
                                                    monkeypatch):
     """A provider that blows up mid-generation still leaves a complete

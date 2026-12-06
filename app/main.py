@@ -42,8 +42,9 @@ from pydantic import BaseModel
 
 from app.ai_generate import LANG_NAMES, generate_concepts, translate_book
 from app.ai_provider import (AIProviderError, configured_providers,
-                             default_provider, list_all_providers,
-                             list_providers, resolve_provider)
+                             default_provider, delete_saved_key,
+                             list_all_providers, list_providers,
+                             resolve_provider, save_key)
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.extract import SUPPORTED, extract_file
@@ -539,6 +540,38 @@ async def ai_providers():
             "all_providers": list_all_providers(),
             "default": default.id if default else None,
             "configured": [p.id for p in configured_providers()]}
+
+
+class AiKeyRequest(BaseModel):
+    provider: str = ""
+    api_key: str = ""
+
+
+@app.post("/api/ai-keys")
+async def save_ai_key(payload: AiKeyRequest):
+    """Save one preset provider's key on the server (web panel: enter
+    once). The key is stored in a 0600 file on the server, never
+    returned by any endpoint, and never written to job data. Only
+    presets are savable — a custom provider needs its base URL and
+    model on every extraction."""
+    provider = payload.provider.strip()
+    api_key = payload.api_key.strip()
+    if len(api_key) > 500:
+        raise HTTPException(400, "کلید بیش از حد طولانی است.")
+    try:
+        save_key(provider, api_key)
+    except ValueError:
+        raise HTTPException(
+            400, "فقط کلید جمینای، OpenAI یا DeepSeek قابل ذخیره است.") from None
+    return {"provider": provider, "saved": True}
+
+
+@app.delete("/api/ai-keys/{provider}")
+async def delete_ai_key(provider: str):
+    """Delete a panel-saved key. An env key (Railway) is untouched:
+    deleting the saved key only falls back to it (or to no key)."""
+    deleted = delete_saved_key(provider.strip())
+    return {"provider": provider.strip(), "deleted": deleted}
 
 
 @app.get("/api/jobs/{job_id}")

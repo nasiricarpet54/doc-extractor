@@ -12,3 +12,4 @@ tests/samples/*.jpg
 tests/samples/fonts/
 .env
 .DS_Store
+ai_keys.json

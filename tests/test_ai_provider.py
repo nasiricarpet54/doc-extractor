@@ -22,9 +22,12 @@ from app.ai_provider import (
     complete,
     configured_providers,
     default_provider,
+    delete_saved_key,
     list_all_providers,
     list_providers,
     resolve_provider,
+    save_key,
+    saved_keys,
 )
 
 
@@ -131,6 +134,38 @@ def test_list_all_providers_marks_configured(monkeypatch):
     assert by_id["openai"]["configured"] is False
     assert by_id["deepseek"]["configured"] is False
     assert by_id["custom"]["configured"] is False
+
+
+def test_saved_key_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_KEYS_FILE", str(tmp_path / "keys.json"))
+    assert saved_keys() == {}
+    save_key("gemini", "k-saved")
+    assert saved_keys() == {"gemini": "k-saved"}
+    # the saved key configures the provider, no env key needed
+    assert [p.id for p in configured_providers()] == ["gemini"]
+    assert resolve_provider("gemini").api_key == "k-saved"
+    assert list_all_providers()[0]["saved"] is True
+    assert list_all_providers()[1]["saved"] is False
+    # deleting removes it
+    assert delete_saved_key("gemini") is True
+    assert saved_keys() == {}
+    assert configured_providers() == []
+    assert delete_saved_key("gemini") is False
+
+
+def test_env_key_beats_saved_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_KEYS_FILE", str(tmp_path / "keys.json"))
+    monkeypatch.setenv("GEMINI_API_KEY", "k-env")
+    save_key("gemini", "k-saved")
+    assert resolve_provider("gemini").api_key == "k-env"
+
+
+def test_save_key_rejects_bad_input(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_KEYS_FILE", str(tmp_path / "keys.json"))
+    with pytest.raises(ValueError):
+        save_key("custom", "k")  # custom is never savable
+    with pytest.raises(ValueError):
+        save_key("gemini", "  ")
 
 
 def test_resolve_custom_needs_all_fields():

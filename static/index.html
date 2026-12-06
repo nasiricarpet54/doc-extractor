@@ -95,7 +95,11 @@
         <div id="keyField" style="margin-top:10px">
           <input id="apiKeyInput" type="password" dir="ltr" placeholder="کلید API — برای جمینای، OpenAI یا DeepSeek (اگر روی سرور کلید نیست، اینجا وارد کنید)"
                  style="width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px">
-          <div class="muted" style="margin-top:4px">کلید فقط برای همین استخراج استفاده می‌شود و هیچ‌جا ذخیره نمی‌شود؛ اگر ارائه‌دهنده کلید سرور دارد، این قسمت را خالی بگذارید.</div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <label id="saveKeyWrap" style="cursor:pointer"><input type="checkbox" id="saveKeyBox" checked> ذخیرهٔ کلید روی سرور — فقط یک بار وارد کنید؛ دفعات بعد لازم نیست</label>
+            <button type="button" id="deleteKeyBtn" class="btn" style="display:none;padding:6px 10px;font-size:13px">حذف کلید ذخیره‌شده</button>
+          </div>
+          <div class="muted" style="margin-top:4px">کلید ذخیره‌شده روی سرور می‌ماند و هیچ‌وقت دوباره نشان داده نمی‌شود؛ اگر تیک ذخیره خاموش باشد، کلید فقط برای همین استخراج استفاده می‌شود. با استقرار دوبارهٔ سرور، کلید ذخیره‌شده پاک می‌شود — برای ماندن همیشگی، کلید را در تنظیمات Railway بگذارید.</div>
         </div>
         <div class="muted" id="aiNote" style="margin-top:6px">توضیح مفاهیم با هوش مصنوعی ساخته می‌شود؛ متن اصلی کتاب همیشه دست‌نخورده می‌ماند. اگر روی سرور کلیدی تنظیم نشده باشد، کتاب به شکل سادهٔ همیشگی ساخته می‌شود.</div>
       </div>
@@ -189,13 +193,30 @@ interactiveBox.addEventListener('change', () => {
 });
 providerSelect.addEventListener('change', () => {
   document.getElementById('customFields').style.display = providerSelect.value === 'custom' ? 'block' : 'none';
+  refreshKeyControls();
+});
+document.getElementById('deleteKeyBtn').addEventListener('click', async () => {
+  const provider = providerSelect.value || '';
+  if (!provider) return;
+  try {
+    await fetch('/api/ai-keys/' + encodeURIComponent(provider), { method: 'DELETE' });
+  } catch (e) { /* the key may already be gone; refresh anyway */ }
+  await loadProviders();
+  errorEl.textContent = 'کلید ذخیره‌شدهٔ ' + provider + ' حذف شد؛ برای کتاب تعاملی، کلید را دوباره وارد کنید.';
 });
 let configuredProviders = new Set();
+let savedProviders = new Set();
+function refreshKeyControls() {
+  const provider = providerSelect.value || '';
+  document.getElementById('saveKeyWrap').style.display = provider === 'custom' ? 'none' : 'inline';
+  document.getElementById('deleteKeyBtn').style.display = savedProviders.has(provider) ? 'inline-block' : 'none';
+}
 async function loadProviders() {
   try {
     const res = await fetch('/api/ai-providers');
     const j = await res.json();
     configuredProviders = new Set(j.configured || []);
+    savedProviders = new Set((j.all_providers || []).filter(p => p.saved).map(p => p.id));
     // every preset is offered; a preset without a server key works
     // when the user types its key below (one extraction, never stored)
     const list = j.all_providers || j.providers || [];
@@ -207,6 +228,7 @@ async function loadProviders() {
       providerSelect.appendChild(opt);
     }
     if (j.default) providerSelect.value = j.default;
+    refreshKeyControls();
     if (!j.configured || !j.configured.length) {
       document.getElementById('aiNote').textContent = 'روی سرور هیچ کلید هوش مصنوعی تنظیم نشده است؛ ارائه‌دهنده را انتخاب کنید و کلید API خود را زیر وارد کنید — کلید فقط برای همین استخراج استفاده می‌شود و ذخیره نمی‌شود. بدون کلید، کتاب به شکل سادهٔ همیشگی ساخته می‌شود.';
     }
@@ -261,6 +283,22 @@ input.addEventListener('change', () => { if (input.files[0]) upload(input.files[
 document.getElementById('urlBtn').addEventListener('click', extractFromUrl);
 document.getElementById('urlInput').addEventListener('keydown', ev => { if (ev.key === 'Enter') extractFromUrl(); });
 
+async function maybeSaveKey(ai) {
+  // preset key + save ticked: store it on the server (enter once),
+  // then the extraction below uses it; a failed save only warns —
+  // the extraction still runs with the in-memory key.
+  if (!ai || !ai.ai_api_key || !document.getElementById('saveKeyBox').checked) return;
+  try {
+    const res = await fetch('/api/ai-keys', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: ai.ai_provider, api_key: ai.ai_api_key }) });
+    if (res.ok) await loadProviders();
+    else document.getElementById('aiNote').textContent = 'کلید روی سرور ذخیره نشد، ولی همین استخراج با کلید واردشده انجام می‌شود.';
+  } catch (e) {
+    document.getElementById('aiNote').textContent = 'کلید روی سرور ذخیره نشد، ولی همین استخراج با کلید واردشده انجام می‌شود.';
+  }
+}
+
 async function extractFromUrl() {
   const url = document.getElementById('urlInput').value.trim();
   if (!url) { errorEl.textContent = 'لینک را وارد کنید.'; return; }
@@ -268,6 +306,7 @@ async function extractFromUrl() {
   if (!choice) return;
   const ai = aiChoice();
   if (!ai) return;
+  await maybeSaveKey(ai);
   errorEl.textContent = ''; resultCard.style.display = 'none';
   progressWrap.style.display = 'block'; barFill.style.width = '5%';
   statusEl.textContent = 'در حال دانلود لینک…';
@@ -291,6 +330,7 @@ async function upload(file) {
   if (!choice) return;
   const ai = aiChoice();
   if (!ai) return;
+  await maybeSaveKey(ai);
   errorEl.textContent = ''; resultCard.style.display = 'none';
   progressWrap.style.display = 'block'; barFill.style.width = '5%';
   statusEl.textContent = 'در حال آپلود ' + file.name + ' …';
