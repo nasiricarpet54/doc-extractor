@@ -42,8 +42,8 @@ from pydantic import BaseModel
 
 from app.ai_generate import LANG_NAMES, generate_concepts, translate_book
 from app.ai_provider import (AIProviderError, configured_providers,
-                             default_provider, list_providers,
-                             resolve_provider)
+                             default_provider, list_all_providers,
+                             list_providers, resolve_provider)
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.extract import SUPPORTED, extract_file
@@ -286,14 +286,16 @@ def _build_zip(job_id: str) -> Path:
 
 
 def _run_extraction(job_id: str, filename: str, input_path: Path,
-                    custom_provider: dict | None = None):
+                    custom_provider: dict | None = None,
+                    preset_api_key: str | None = None):
     # one extraction at a time (see MAX_WORKERS): a full book already
     # takes most of a 1 GB container, and two at once would OOM it.
     # The result itself is NOT kept in memory — it lives in
     # extracted.json on disk and job_result reads it from there.
-    # custom_provider (a one-off custom AI key) arrives here as a plain
-    # background-task argument only: it is never written to the job
-    # dict, job.json, or any log.
+    # custom_provider (a one-off custom AI key) and preset_api_key (a
+    # one-off key for a preset provider, typed into the web panel)
+    # arrive here as plain background-task arguments only: they are
+    # never written to the job dict, job.json, or any log.
     with _extraction_semaphore:
         try:
             _set(job_id, status="processing", progress=0.0)
@@ -313,7 +315,8 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
             if job.get("interactive", True):
                 try:
                     provider = resolve_provider(
-                        job.get("ai_provider") or "", custom_provider)
+                        job.get("ai_provider") or "", custom_provider,
+                        api_key=preset_api_key)
                 except AIProviderError:
                     provider = None
                 if provider is not None:
@@ -374,13 +377,15 @@ def _start_job(filename: str, input_path: Path,
                subject: str = "",
                interactive: bool = True, ai_provider: str = "",
                translate: bool = False, translate_lang: str = "fa",
-               custom_provider: dict | None = None) -> str:
+               custom_provider: dict | None = None,
+               preset_api_key: str | None = None) -> str:
     """Create a job for an already-saved input file and start extraction.
 
     The job id is the input file's parent directory name, so the caller
     creates the job dir first and saves the input inside it.
-    ``custom_provider`` (a one-off custom AI key) is passed through to
-    the background task only — never stored in the job dict or job.json.
+    ``custom_provider`` (a one-off custom AI key) and ``preset_api_key``
+    (a one-off key for a preset provider) are passed through to the
+    background task only — never stored in the job dict or job.json.
     """
     job_id = input_path.parent.name
     with jobs_lock:
@@ -395,7 +400,7 @@ def _start_job(filename: str, input_path: Path,
                         "translate_lang": translate_lang}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_extraction, job_id, filename, input_path,
-                              custom_provider)
+                              custom_provider, preset_api_key)
     return job_id
 
 
@@ -406,6 +411,10 @@ class UrlRequest(BaseModel):
     subject: str = ""
     interactive: bool = True
     ai_provider: str = ""
+    ai_api_key: str = ""
+    ai_custom_base_url: str = ""
+    ai_custom_api_key: str = ""
+    ai_custom_model: str = ""
     translate: bool = False
     translate_lang: str = "fa"
 
@@ -426,6 +435,7 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                            subject: str = Form(""),
                            interactive: bool = Form(True),
                            ai_provider: str = Form(""),
+                           ai_api_key: str = Form(""),
                            ai_custom_base_url: str = Form(""),
                            ai_custom_api_key: str = Form(""),
                            ai_custom_model: str = Form(""),
@@ -444,21 +454,26 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
     d.mkdir(parents=True, exist_ok=True)
     input_path = d / ("input" + ext)
     input_path.write_bytes(data)
-    # a custom AI key for this one extraction only: in-memory, never
-    # stored, never logged
+    # a one-off AI key for this extraction only: in-memory, never
+    # stored, never logged — a custom provider's key, or a preset
+    # provider's key typed into the web panel
     custom_provider = None
+    preset_api_key = None
     if ai_provider.strip() == "custom" and ai_custom_base_url.strip() \
             and ai_custom_api_key.strip() and ai_custom_model.strip():
         custom_provider = {"base_url": ai_custom_base_url.strip(),
                            "api_key": ai_custom_api_key.strip(),
                            "model": ai_custom_model.strip()}
+    elif ai_api_key.strip():
+        preset_api_key = ai_api_key.strip()
     if translate_lang not in LANG_NAMES:
         translate_lang = "fa"
     _start_job(file.filename, input_path, background_tasks,
                save_to_exam, grade.strip(), subject.strip(),
                interactive=interactive, ai_provider=ai_provider.strip(),
                translate=translate, translate_lang=translate_lang,
-               custom_provider=custom_provider)
+               custom_provider=custom_provider,
+               preset_api_key=preset_api_key)
     return {"job_id": job_id}
 
 
@@ -489,13 +504,27 @@ async def extract_url_endpoint(payload: UrlRequest,
     downloaded.replace(input_path)
     if payload.translate_lang not in LANG_NAMES:
         payload.translate_lang = "fa"
+    # same one-off keys as the upload flow (in-memory only)
+    custom_provider = None
+    preset_api_key = None
+    if payload.ai_provider.strip() == "custom" \
+            and payload.ai_custom_base_url.strip() \
+            and payload.ai_custom_api_key.strip() \
+            and payload.ai_custom_model.strip():
+        custom_provider = {"base_url": payload.ai_custom_base_url.strip(),
+                           "api_key": payload.ai_custom_api_key.strip(),
+                           "model": payload.ai_custom_model.strip()}
+    elif payload.ai_api_key.strip():
+        preset_api_key = payload.ai_api_key.strip()
     _start_job(filename, input_path, background_tasks,
                payload.save_to_exam, payload.grade.strip(),
                payload.subject.strip(),
                interactive=payload.interactive,
                ai_provider=payload.ai_provider.strip(),
                translate=payload.translate,
-               translate_lang=payload.translate_lang)
+               translate_lang=payload.translate_lang,
+               custom_provider=custom_provider,
+               preset_api_key=preset_api_key)
     return {"job_id": job_id}
 
 
@@ -507,6 +536,7 @@ async def ai_providers():
     providers = list_providers()
     default = default_provider()
     return {"providers": providers,
+            "all_providers": list_all_providers(),
             "default": default.id if default else None,
             "configured": [p.id for p in configured_providers()]}
 

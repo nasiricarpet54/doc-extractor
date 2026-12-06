@@ -171,6 +171,61 @@ def test_custom_key_is_never_stored(isolated_jobs, monkeypatch):
     assert calls[0].model == "test-model"
 
 
+def test_preset_key_is_never_stored(isolated_jobs, monkeypatch):
+    """A preset key typed into the panel for one extraction is used
+    in-memory only: it must not appear in job.json, the job status,
+    or any job file."""
+    secret = "sk-panel-gemini-123"
+    calls = []
+
+    def fake_concepts(provider, result, chapters):
+        calls.append(provider)
+        return {"concepts": {}, "by_chapter": []}
+
+    monkeypatch.setattr(main_mod, "generate_concepts", fake_concepts)
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client, data={
+            "ai_provider": "gemini",
+            "ai_api_key": secret})
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["status"] == "done"
+        assert secret not in json.dumps(s, ensure_ascii=False)
+        job_json = (isolated_jobs / job_id / "job.json").read_text(
+            encoding="utf-8")
+        assert secret not in job_json
+        assert "sk-panel" not in job_json
+        for path in (isolated_jobs / job_id).rglob("*"):
+            if path.is_file() and path.name != "input.txt":
+                assert secret.encode() not in path.read_bytes(), path
+    # the panel key really was the one used for the job
+    assert calls and calls[0].id == "gemini"
+    assert calls[0].api_key == secret
+    assert calls[0].model == "gemini-3-flash-preview"
+
+
+def test_ai_providers_lists_all_presets(monkeypatch, isolated_jobs):
+    for var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY",
+                "CUSTOM_AI_BASE_URL", "CUSTOM_AI_API_KEY",
+                "CUSTOM_AI_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "key-one")
+    with TestClient(app) as client:
+        r = client.get("/api/ai-providers")
+    body = r.json()
+    # the bot still sees configured-only
+    assert [p["id"] for p in body["providers"]] == ["gemini", "custom"]
+    # the panel sees every preset, with its configured flag
+    by_id = {p["id"]: p for p in body["all_providers"]}
+    assert [p["id"] for p in body["all_providers"]] == [
+        "gemini", "openai", "deepseek", "custom"]
+    assert by_id["gemini"]["configured"] is True
+    assert by_id["openai"]["configured"] is False
+    assert by_id["deepseek"]["configured"] is False
+    assert by_id["custom"]["configured"] is False
+    assert body["default"] == "gemini"
+    assert "key-one" not in r.text
+
+
 def test_generation_failure_never_fails_extraction(isolated_jobs,
                                                    monkeypatch):
     """A provider that blows up mid-generation still leaves a complete

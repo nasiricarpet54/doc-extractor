@@ -22,6 +22,7 @@ from app.ai_provider import (
     complete,
     configured_providers,
     default_provider,
+    list_all_providers,
     list_providers,
     resolve_provider,
 )
@@ -99,6 +100,37 @@ def test_list_providers_always_offers_custom(monkeypatch):
     assert listed == [{"id": "gemini", "label": "جمینای (Gemini)"},
                       {"id": "custom",
                        "label": "سفارشی — آدرس بیس + کلید + مدل"}]
+
+
+def test_resolve_preset_with_per_request_key(monkeypatch):
+    # no server key at all: a key typed into the panel still works
+    p = resolve_provider("gemini", api_key="k-panel")
+    assert p is not None and p.id == "gemini"
+    assert p.transport == "gemini"
+    assert p.model == "gemini-3-flash-preview"
+    assert p.base_url == "https://generativelanguage.googleapis.com/v1beta"
+    assert p.api_key == "k-panel"
+    assert "k-panel" not in repr(p)
+
+
+def test_resolve_preset_key_overrides_server_key(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k-server")
+    p = resolve_provider("gemini", api_key="k-panel")
+    assert p is not None and p.api_key == "k-panel"
+    # without a panel key, the server key is used
+    assert resolve_provider("gemini").api_key == "k-server"
+
+
+def test_list_all_providers_marks_configured(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k-g")
+    listed = list_all_providers()
+    assert [p["id"] for p in listed] == ["gemini", "openai", "deepseek",
+                                         "custom"]
+    by_id = {p["id"]: p for p in listed}
+    assert by_id["gemini"]["configured"] is True
+    assert by_id["openai"]["configured"] is False
+    assert by_id["deepseek"]["configured"] is False
+    assert by_id["custom"]["configured"] is False
 
 
 def test_resolve_custom_needs_all_fields():

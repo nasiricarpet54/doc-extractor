@@ -20,8 +20,9 @@ Providers
 Keys
 ----
 Server keys come ONLY from environment variables (``GEMINI_API_KEY``,
-``OPENAI_API_KEY``, ``DEEPSEEK_API_KEY``, ``CUSTOM_AI_*``). A custom key
-supplied for one extraction lives only in memory for that job: it is
+``OPENAI_API_KEY``, ``DEEPSEEK_API_KEY``, ``CUSTOM_AI_*``). A key supplied
+for one extraction — a custom provider's key, or a preset provider's key
+typed into the web panel — lives only in memory for that job: it is
 never written to disk, job.json, or logs, and the bot never asks for one
 (the bot only picks among the server-configured providers).
 
@@ -49,6 +50,7 @@ __all__ = [
     "configured_providers",
     "default_provider",
     "list_providers",
+    "list_all_providers",
     "resolve_provider",
     "complete",
 ]
@@ -61,6 +63,14 @@ DEFAULT_MODELS = {
     "gemini": "gemini-3-flash-preview",
     "openai": "gpt-4o-mini",
     "deepseek": "deepseek-chat",
+}
+
+# Preset endpoints (base URL + transport), shared by the env-key presets
+# and by a per-extraction key typed into the web panel.
+PRESET_ENDPOINTS = {
+    "gemini": (GEMINI_BASE, "gemini"),
+    "openai": (OPENAI_BASE, "openai"),
+    "deepseek": (DEEPSEEK_BASE, "openai"),
 }
 
 LABELS = {
@@ -134,14 +144,31 @@ def configured_providers() -> list[Provider]:
 
 
 def list_providers() -> list[dict]:
-    """Public list for the web panel / bot: id + label only, no keys.
+    """Public list for the bot: id + label only, no keys.
 
+    Only server-configured providers plus ``custom`` (the bot never asks
+    for a key, so it only ever offers providers that already work).
     ``custom`` is always offered: the user supplies its base URL, key
     and model per extraction (web panel only, never the bot)."""
     providers = [{"id": p.id, "label": p.label}
                  for p in configured_providers()]
     providers.append({"id": "custom", "label": LABELS["custom"]})
     return providers
+
+
+def list_all_providers() -> list[dict]:
+    """Every preset for the web panel, with whether the server already
+    has a key for it. The panel offers all of them: a preset without a
+    server key works when the user types its key for that one
+    extraction (in-memory only, never stored)."""
+    configured = {p.id for p in configured_providers()}
+    out = []
+    for provider_id in ("gemini", "openai", "deepseek"):
+        out.append({"id": provider_id, "label": LABELS[provider_id],
+                    "configured": provider_id in configured})
+    out.append({"id": "custom", "label": LABELS["custom"],
+                "configured": "custom" in configured})
+    return out
 
 
 def default_provider() -> Provider | None:
@@ -151,13 +178,17 @@ def default_provider() -> Provider | None:
 
 
 def resolve_provider(name: str | None,
-                     custom: dict | None = None) -> Provider | None:
+                     custom: dict | None = None,
+                     api_key: str | None = None) -> Provider | None:
     """Resolve a per-job provider choice.
 
     ``name`` is a preset id (``gemini``/``openai``/``deepseek``), ``custom``
     (needs ``custom`` = {base_url, api_key, model}, in-memory only), or
-    empty/None for the server default. Returns None when the choice
-    cannot be satisfied (e.g. no key configured)."""
+    empty/None for the server default. ``api_key`` is a key typed into
+    the web panel for one extraction: for a preset it overrides the
+    server key (in-memory only, never stored); without it, the server
+    key is used. Returns None when the choice cannot be satisfied
+    (e.g. no key configured and none supplied)."""
     if name == "custom":
         custom = custom or {}
         base_url = str(custom.get("base_url") or "").strip()
@@ -169,6 +200,13 @@ def resolve_provider(name: str | None,
                         transport="openai", base_url=base_url.rstrip("/"),
                         api_key=api_key, model=model)
     if name:
+        key = str(api_key or "").strip()
+        if key and name in PRESET_ENDPOINTS:
+            base_url, transport = PRESET_ENDPOINTS[name]
+            return Provider(id=name, label=LABELS[name],
+                            transport=transport,
+                            base_url=base_url.rstrip("/"),
+                            api_key=key, model=DEFAULT_MODELS[name])
         for provider in configured_providers():
             if provider.id == name:
                 return provider

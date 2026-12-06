@@ -91,8 +91,11 @@
             <input id="customModel" dir="ltr" placeholder="نام مدل"
                    style="flex:1;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px;min-width:140px">
           </div>
-          <input id="customApiKey" type="password" dir="ltr" placeholder="کلید API — فقط برای همین استخراج استفاده می‌شود و ذخیره نمی‌شود"
-                 style="width:100%;margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px">
+        </div>
+        <div id="keyField" style="margin-top:10px">
+          <input id="apiKeyInput" type="password" dir="ltr" placeholder="کلید API — برای جمینای، OpenAI یا DeepSeek (اگر روی سرور کلید نیست، اینجا وارد کنید)"
+                 style="width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px">
+          <div class="muted" style="margin-top:4px">کلید فقط برای همین استخراج استفاده می‌شود و هیچ‌جا ذخیره نمی‌شود؛ اگر ارائه‌دهنده کلید سرور دارد، این قسمت را خالی بگذارید.</div>
         </div>
         <div class="muted" id="aiNote" style="margin-top:6px">توضیح مفاهیم با هوش مصنوعی ساخته می‌شود؛ متن اصلی کتاب همیشه دست‌نخورده می‌ماند. اگر روی سرور کلیدی تنظیم نشده باشد، کتاب به شکل سادهٔ همیشگی ساخته می‌شود.</div>
       </div>
@@ -187,22 +190,25 @@ interactiveBox.addEventListener('change', () => {
 providerSelect.addEventListener('change', () => {
   document.getElementById('customFields').style.display = providerSelect.value === 'custom' ? 'block' : 'none';
 });
+let configuredProviders = new Set();
 async function loadProviders() {
   try {
     const res = await fetch('/api/ai-providers');
     const j = await res.json();
+    configuredProviders = new Set(j.configured || []);
+    // every preset is offered; a preset without a server key works
+    // when the user types its key below (one extraction, never stored)
+    const list = j.all_providers || j.providers || [];
     providerSelect.innerHTML = '';
-    for (const p of (j.providers || [])) {
+    for (const p of list) {
       const opt = document.createElement('option');
-      opt.value = p.id; opt.textContent = p.label;
+      opt.value = p.id;
+      opt.textContent = p.label + ((p.configured === false) ? ' — نیاز به کلید' : ((j.configured || []).includes(p.id) ? ' — کلید سرور' : ''));
       providerSelect.appendChild(opt);
     }
     if (j.default) providerSelect.value = j.default;
     if (!j.configured || !j.configured.length) {
-      // no server key: interactive stays possible only with a custom key
-      interactiveBox.checked = false;
-      document.getElementById('aiFields').style.display = 'none';
-      document.getElementById('aiNote').textContent = 'روی سرور هیچ کلید هوش مصنوعی تنظیم نشده است؛ بدون کلید، کتاب به شکل سادهٔ همیشگی ساخته می‌شود. برای کتاب تعاملی، «سفارشی» را انتخاب کنید و کلید خود را بدهید — کلید فقط برای همین استخراج استفاده می‌شود و ذخیره نمی‌شود.';
+      document.getElementById('aiNote').textContent = 'روی سرور هیچ کلید هوش مصنوعی تنظیم نشده است؛ ارائه‌دهنده را انتخاب کنید و کلید API خود را زیر وارد کنید — کلید فقط برای همین استخراج استفاده می‌شود و ذخیره نمی‌شود. بدون کلید، کتاب به شکل سادهٔ همیشگی ساخته می‌شود.';
     }
   } catch (e) { /* providers stay empty: the book is plain */ }
 }
@@ -211,15 +217,24 @@ loadProviders();
 function aiChoice() {
   const on = interactiveBox.checked;
   const provider = providerSelect.value || '';
+  const key = document.getElementById('apiKeyInput').value.trim();
   const out = { interactive: on, ai_provider: provider,
                 translate: document.getElementById('translateBox').checked,
                 translate_lang: document.getElementById('translateLangSelect').value || 'fa' };
   if (provider === 'custom') {
     out.ai_custom_base_url = document.getElementById('customBaseUrl').value.trim();
-    out.ai_custom_api_key = document.getElementById('customApiKey').value.trim();
+    out.ai_custom_api_key = key;
     out.ai_custom_model = document.getElementById('customModel').value.trim();
     if (on && (!out.ai_custom_base_url || !out.ai_custom_api_key || !out.ai_custom_model)) {
       errorEl.textContent = 'برای هوش مصنوعی سفارشی، آدرس پایه، کلید API و نام مدل را وارد کنید.';
+      return null;
+    }
+  } else if (on && provider) {
+    // a preset needs a key: the server's, or one typed here for this extraction
+    out.ai_api_key = key;
+    if (!configuredProviders.has(provider) && !key) {
+      const label = providerSelect.options[providerSelect.selectedIndex]?.textContent || provider;
+      errorEl.textContent = 'برای «' + label + '» کلید API وارد کنید — روی سرور کلیدی برای آن تنظیم نشده است.';
       return null;
     }
   }
@@ -286,6 +301,7 @@ async function upload(file) {
   fd.append('ai_provider', ai.ai_provider);
   fd.append('translate', ai.translate ? 'true' : 'false');
   fd.append('translate_lang', ai.translate_lang);
+  if (ai.ai_api_key) fd.append('ai_api_key', ai.ai_api_key);
   if (ai.ai_custom_base_url) fd.append('ai_custom_base_url', ai.ai_custom_base_url);
   if (ai.ai_custom_api_key) fd.append('ai_custom_api_key', ai.ai_custom_api_key);
   if (ai.ai_custom_model) fd.append('ai_custom_model', ai.ai_custom_model);
