@@ -268,11 +268,14 @@ async def on_exam_choice(update: Update,
                          context: ContextTypes.DEFAULT_TYPE) -> None:
     """Inline yes/no for the exam-database choice (before extraction)."""
     query = update.callback_query
-    await query.answer()
     pending = context.user_data.get("pending")
     if pending is None:
+        # Answer exactly once, carrying the alert: a second answer() for
+        # the same query id is rejected by Telegram (400 BadRequest) and
+        # the handler would die silently for the user.
         await query.answer(EXAM_EXPIRED, show_alert=True)
         return
+    await query.answer()
     if query.data == "exam:yes":
         context.user_data["awaiting_grade_subject"] = True
         await _safe_edit(query.message, ASK_GRADE_SUBJECT)
@@ -484,12 +487,18 @@ async def _send_outputs(update, context, status_msg, client, job_id,
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Re-download buttons: dl:<kind>:<job_id>."""
+    """Re-download buttons: dl:<kind>:<job_id>.
+
+    The callback query is answered exactly once: the missing-file
+    branches carry the alert as the single answer, and the normal path
+    answers plainly just before sending. A second answer() for the same
+    query id is rejected by Telegram (400 BadRequest).
+    """
     query = update.callback_query
-    await query.answer()
     try:
         _, kind, job_id = query.data.split(":", 2)
     except ValueError:
+        await query.answer()
         return
     client = _client(context)
     chat = update.effective_chat
@@ -523,8 +532,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
             name, label = f"extracted-{job_id}.{kind}", kind.upper()
     except ExtractorError as exc:
+        await query.answer()
         await chat.send_message(f"خطا: {exc}")
         return
+    await query.answer()
     if send_too_big(len(data)):
         await chat.send_message(
             f"فایل {label} بزرگ‌تر از ۵۰ مگابایت است؛ از این لینک دانلودش کن:"

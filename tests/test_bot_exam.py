@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from telegram import InlineKeyboardMarkup
+from telegram.error import BadRequest
 
 from app.bot import (
     ASK_GRADE_SUBJECT,
@@ -100,6 +101,11 @@ class FakeQuery:
         self.answers = []
 
     async def answer(self, text=None, show_alert=False):
+        # Mirror Telegram: a callback query can be answered exactly once;
+        # a second answer() is rejected with 400 BadRequest.
+        if self.answers:
+            raise BadRequest("Query is too old and response timeout "
+                             "expired or query id is invalid")
         self.answers.append((text, show_alert))
 
 
@@ -284,9 +290,44 @@ async def _test_exam_choice_without_pending_shows_alert():
     ctx = FakeContext(client)
     query = FakeQuery("exam:yes")
     await on_exam_choice(_update(query=query), ctx)
-    assert query.answers[-1] == (EXAM_EXPIRED, True)
+    # Exactly one answer, carrying the alert (a second answer() would
+    # raise BadRequest, like Telegram does for a re-answered query).
+    assert query.answers == [(EXAM_EXPIRED, True)]
     client.upload_file.assert_not_awaited()
     client.extract_url.assert_not_awaited()
+
+
+def test_exam_no_without_pending_shows_alert():
+    run(_test_exam_no_without_pending_shows_alert())
+
+
+async def _test_exam_no_without_pending_shows_alert():
+    # Regression: tapping «فقط استخراج شود» after a bot restart (pending
+    # is in-memory, so it is gone) died silently — the handler answered
+    # the query twice and Telegram rejected the second answer.
+    client = _mock_client()
+    ctx = FakeContext(client)
+    query = FakeQuery("exam:no")
+    await on_exam_choice(_update(query=query), ctx)
+    assert query.answers == [(EXAM_EXPIRED, True)]
+    client.upload_file.assert_not_awaited()
+    client.extract_url.assert_not_awaited()
+
+
+def test_exam_no_with_pending_starts_extraction():
+    run(_test_exam_no_with_pending_starts_extraction())
+
+
+async def _test_exam_no_with_pending_starts_extraction():
+    client = _mock_client()
+    ctx = FakeContext(client)
+    ctx.user_data["pending"] = {"kind": "url",
+                                "url": "https://example.com/book.pdf"}
+    query = FakeQuery("exam:no")
+    await on_exam_choice(_update(query=query), ctx)
+    assert query.answers == [(None, False)]
+    client.extract_url.assert_awaited_once()
+    await _drain()
 
 
 # --------------------------------------------------------------------------
@@ -346,4 +387,6 @@ async def _test_dl_exam_callback_missing_bundle_alerts():
     ctx = FakeContext(client)
     query = FakeQuery("dl:exam:job1")
     await on_callback(_update(query=query), ctx)
-    assert query.answers[-1] == ("بستهٔ فصل‌ها برای این کار موجود نیست.", True)
+    # Exactly one answer, carrying the alert (a second answer() would
+    # raise BadRequest, like Telegram does for a re-answered query).
+    assert query.answers == [("بستهٔ فصل‌ها برای این کار موجود نیست.", True)]
