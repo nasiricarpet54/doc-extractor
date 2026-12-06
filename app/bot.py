@@ -109,6 +109,8 @@ ASK_GRADE_SUBJECT = ("پایه و درس کتاب را در یک پیام بفر
 
 EXAM_EXPIRED = ("این انتخاب منقضی شده؛ فایل را دوباره بفرست.")
 
+ERROR_TEXT = "خطایی در پردازش رخ داد؛ لطفاً دوباره تلاش کنید."
+
 
 def _exam_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
@@ -134,10 +136,37 @@ def _client(context: ContextTypes.DEFAULT_TYPE) -> ExtractorClient:
     return context.bot_data["client"]
 
 
+def _bot_version() -> str:
+    """Short commit this bot process was deployed from.
+
+    Railway injects RAILWAY_GIT_COMMIT_SHA into every deployment from
+    the repo; without it (local runs, older deploys) the version is
+    "local" — which itself tells the user the marker is not wired.
+    """
+    return os.environ.get("RAILWAY_GIT_COMMIT_SHA", "local")[:7]
+
+
+async def _answer(query, text: str | None = None,
+                  show_alert: bool = False) -> bool:
+    """Answer a callback query, tolerating a stale query id.
+
+    Telegram rejects answer() for a query that is too old (400
+    BadRequest). That must never kill the handler — the edit/send that
+    follows is the real reply the user is waiting for.
+    """
+    try:
+        await query.answer(text, show_alert=show_alert)
+        return True
+    except BadRequest as exc:
+        logger.warning("callback answer rejected (stale query): %s", exc)
+        return False
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("pending", None)
     context.user_data.pop("awaiting_grade_subject", None)
-    await update.message.reply_text(START_TEXT)
+    await update.message.reply_text(
+        START_TEXT + f"\n\nنسخهٔ ربات: {_bot_version()}")
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -163,7 +192,8 @@ async def ai_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(f"خطا: {exc}")
         return
     if not providers:
-        await update.message.reply_text(AI_NONE)
+        await update.message.reply_text(
+            AI_NONE + f"\n\nنسخهٔ ربات: {_bot_version()}")
         return
     rows = [[InlineKeyboardButton(p["label"],
                                   callback_data=f"ai:{p['id']}")]
@@ -177,7 +207,7 @@ async def ai_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_ai_choice(update: Update,
                        context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    await _answer(query)
     choice = query.data.split(":", 1)[1]
     if choice == "off":
         context.user_data["interactive"] = False
@@ -203,7 +233,7 @@ async def translate_cmd(update: Update,
 async def on_translate_choice(update: Update,
                               context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
+    await _answer(query)
     choice = query.data.split(":", 1)[1]
     if choice == "off":
         context.user_data["translate"] = False
@@ -273,9 +303,13 @@ async def on_exam_choice(update: Update,
         # Answer exactly once, carrying the alert: a second answer() for
         # the same query id is rejected by Telegram (400 BadRequest) and
         # the handler would die silently for the user.
-        await query.answer(EXAM_EXPIRED, show_alert=True)
+        if not await _answer(query, EXAM_EXPIRED, show_alert=True):
+            # The tap confirmation itself was rejected (stale query):
+            # show the notice by editing the message instead, so the
+            # user still sees why nothing happened.
+            await _safe_edit(query.message, EXAM_EXPIRED)
         return
-    await query.answer()
+    await _answer(query)
     if query.data == "exam:yes":
         context.user_data["awaiting_grade_subject"] = True
         await _safe_edit(query.message, ASK_GRADE_SUBJECT)
@@ -498,7 +532,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         _, kind, job_id = query.data.split(":", 2)
     except ValueError:
-        await query.answer()
+        await _answer(query)
         return
     client = _client(context)
     chat = update.effective_chat
@@ -506,15 +540,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if kind == "exam":
             data = await client.download_exam_bundle(job_id)
             if data is None:
-                await query.answer("بستهٔ فصل‌ها برای این کار موجود نیست.",
-                                   show_alert=True)
+                if not await _answer(
+                        query, "بستهٔ فصل‌ها برای این کار موجود نیست.",
+                        show_alert=True):
+                    await chat.send_message(
+                        "بستهٔ فصل‌ها برای این کار موجود نیست.")
                 return
             name, label = f"extracted-{job_id}-exam-bundle.zip", "بستهٔ فصل‌ها"
         elif kind == "docx":
             data = await client.download_docx(job_id)
             if data is None:
-                await query.answer("خروجی Word برای این کار موجود نیست.",
-                                   show_alert=True)
+                if not await _answer(
+                        query, "خروجی Word برای این کار موجود نیست.",
+                        show_alert=True):
+                    await chat.send_message(
+                        "خروجی Word برای این کار موجود نیست.")
                 return
             name, label = f"extracted-{job_id}.docx", "Word"
         elif kind == "zip":
@@ -527,15 +567,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                       "html": "book.html", "json": "extracted.json"}.get(kind)
             data = members.get(member) if member else None
             if data is None:
-                await query.answer("این فایل برای این کار موجود نیست.",
-                                   show_alert=True)
+                if not await _answer(
+                        query, "این فایل برای این کار موجود نیست.",
+                        show_alert=True):
+                    await chat.send_message(
+                        "این فایل برای این کار موجود نیست.")
                 return
             name, label = f"extracted-{job_id}.{kind}", kind.upper()
     except ExtractorError as exc:
-        await query.answer()
+        await _answer(query)
         await chat.send_message(f"خطا: {exc}")
         return
-    await query.answer()
+    await _answer(query)
     if send_too_big(len(data)):
         await chat.send_message(
             f"فایل {label} بزرگ‌تر از ۵۰ مگابایت است؛ از این لینک دانلودش کن:"
@@ -553,6 +596,27 @@ async def _safe_edit(message, text: str, reply_markup=None) -> None:
             logger.warning("edit failed: %s", exc)
     except Exception:  # noqa: BLE001 - message deleted etc.
         logger.warning("edit failed", exc_info=True)
+
+
+async def on_error(update: object,
+                   context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log every handler failure and tell the user — never silent again.
+
+    python-telegram-bot routes all handler exceptions here. Without a
+    registered error handler the user only sees a dead button; with it
+    they get a short Persian notice while the traceback goes to the logs.
+    """
+    err = getattr(context, "error", None)
+    logger.error("bot handler failed: %s", err, exc_info=err)
+    chat = None
+    if update is not None:
+        chat = getattr(update, "effective_chat", None)
+    if chat is None:
+        return
+    try:
+        await chat.send_message(ERROR_TEXT)
+    except Exception:  # noqa: BLE001 - already failing; don't cascade
+        logger.warning("error notice failed", exc_info=True)
 
 
 def build_application(token: str, base_url: str) -> Application:
@@ -579,6 +643,7 @@ def build_application(token: str, base_url: str) -> Application:
     app.add_handler(CallbackQueryHandler(on_translate_choice,
                                          pattern=r"^tr:"))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^dl:"))
+    app.add_error_handler(on_error)
     return app
 
 

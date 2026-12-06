@@ -17,13 +17,16 @@ from telegram.error import BadRequest
 
 from app.bot import (
     ASK_GRADE_SUBJECT,
+    ERROR_TEXT,
     EXAM_ASK,
     EXAM_EXPIRED,
     _parse_grade_subject,
     on_callback,
     on_document,
+    on_error,
     on_exam_choice,
     on_text,
+    start,
 )
 from app.bot_client import ExtractorClient
 
@@ -390,3 +393,128 @@ async def _test_dl_exam_callback_missing_bundle_alerts():
     # Exactly one answer, carrying the alert (a second answer() would
     # raise BadRequest, like Telegram does for a re-answered query).
     assert query.answers == [("بستهٔ فصل‌ها برای این کار موجود نیست.", True)]
+
+
+# --------------------------------------------------------------------------
+# stale answers, error handler, version marker
+# --------------------------------------------------------------------------
+
+class StaleQuery(FakeQuery):
+    """A callback query Telegram already rejected (too old)."""
+
+    async def answer(self, text=None, show_alert=False):
+        raise BadRequest("Query is too old and response timeout "
+                         "expired or query id is invalid")
+
+
+def test_exam_no_stale_answer_still_extracts():
+    run(_test_exam_no_stale_answer_still_extracts())
+
+
+async def _test_exam_no_stale_answer_still_extracts():
+    # If Telegram rejects answer() (stale query), the handler must still
+    # proceed — the user waits for the extraction, not the tap
+    # confirmation.
+    client = _mock_client()
+    client.upload_file.return_value = "job1"
+    ctx = FakeContext(client)
+    ctx.user_data["pending"] = {"kind": "file", "file_id": "file-1",
+                                "file_name": "book.pdf"}
+    msg = FakeMessage()
+    query = StaleQuery("exam:no", message=msg)
+    await on_exam_choice(_update(query=query), ctx)
+    await _drain()
+    client.upload_file.assert_awaited_once()
+    assert any("۱۲۰" in e or "120" in e for e in msg.edits)
+
+
+def test_exam_yes_stale_answer_still_asks_grade():
+    run(_test_exam_yes_stale_answer_still_asks_grade())
+
+
+async def _test_exam_yes_stale_answer_still_asks_grade():
+    client = _mock_client()
+    ctx = FakeContext(client)
+    ctx.user_data["pending"] = {"kind": "file", "file_id": "file-1",
+                                "file_name": "book.pdf"}
+    msg = FakeMessage()
+    query = StaleQuery("exam:yes", message=msg)
+    await on_exam_choice(_update(query=query), ctx)
+    assert ctx.user_data["awaiting_grade_subject"] is True
+    assert msg.edits == [ASK_GRADE_SUBJECT]
+
+
+def test_exam_expired_stale_answer_edits_message():
+    run(_test_exam_expired_stale_answer_edits_message())
+
+
+async def _test_exam_expired_stale_answer_edits_message():
+    # No pending AND the alert itself is rejected: the notice must still
+    # reach the user, by editing the question message.
+    client = _mock_client()
+    ctx = FakeContext(client)
+    query = StaleQuery("exam:no")
+    await on_exam_choice(_update(query=query), ctx)
+    assert query.message.edits == [EXAM_EXPIRED]
+    client.upload_file.assert_not_awaited()
+
+
+def test_dl_callback_stale_answer_still_sends():
+    run(_test_dl_callback_stale_answer_still_sends())
+
+
+async def _test_dl_callback_stale_answer_still_sends():
+    client = _mock_client()
+    ctx = FakeContext(client)
+    query = StaleQuery("dl:txt:job1")
+    update = _update(query=query)
+    chat = FakeChat()
+    update.effective_chat = chat
+    await on_callback(update, ctx)
+    assert any(n.endswith(".txt") for n, _ in chat.documents)
+
+
+def test_error_handler_notifies_chat():
+    run(_test_error_handler_notifies_chat())
+
+
+async def _test_error_handler_notifies_chat():
+    ctx = FakeContext(_mock_client())
+    ctx.error = RuntimeError("boom")
+    update = _update()
+    await on_error(update, ctx)
+    assert update.effective_chat.sent == [ERROR_TEXT]
+
+
+def test_error_handler_without_update_does_not_crash():
+    run(_test_error_handler_without_update_does_not_crash())
+
+
+async def _test_error_handler_without_update_does_not_crash():
+    ctx = FakeContext(_mock_client())
+    ctx.error = RuntimeError("boom")
+    await on_error(None, ctx)
+
+
+def test_start_shows_version(monkeypatch):
+    monkeypatch.setenv("RAILWAY_GIT_COMMIT_SHA", "abcdef1234567890")
+    run(_test_start_shows_version())
+
+
+async def _test_start_shows_version():
+    ctx = FakeContext(_mock_client())
+    msg = FakeMessage(text="/start")
+    await start(_update(msg=msg), ctx)
+    assert msg.replies[0].endswith("نسخهٔ ربات: abcdef1")
+
+
+def test_start_version_defaults_to_local(monkeypatch):
+    monkeypatch.delenv("RAILWAY_GIT_COMMIT_SHA", raising=False)
+    run(_test_start_version_defaults_to_local())
+
+
+async def _test_start_version_defaults_to_local():
+    ctx = FakeContext(_mock_client())
+    msg = FakeMessage(text="/start")
+    await start(_update(msg=msg), ctx)
+    assert msg.replies[0].endswith("نسخهٔ ربات: local")

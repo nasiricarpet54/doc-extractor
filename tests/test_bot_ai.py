@@ -25,6 +25,7 @@ from tests.test_bot_exam import (
     FakeContext,
     FakeMessage,
     FakeQuery,
+    StaleQuery,
     _drain,
     _mock_client,
     _update,
@@ -68,7 +69,8 @@ async def _test_ai_cmd_no_providers():
     ctx = FakeContext(client)
     msg = FakeMessage(text="/ai")
     await ai_cmd(_update(msg=msg), ctx)
-    assert msg.replies == [AI_NONE]
+    assert msg.replies[0].startswith(AI_NONE)
+    assert "نسخهٔ ربات: " in msg.replies[0]
     assert msg.reply_markups[0] is None
 
 
@@ -107,6 +109,37 @@ async def _test_translate_choice_stores_language():
     await on_translate_choice(
         _update(query=FakeQuery("tr:off", message=msg)), ctx)
     assert ctx.user_data["translate"] is False
+
+
+def test_ai_choice_stale_answer_still_stores():
+    run(_test_ai_choice_stale_answer_still_stores())
+
+
+async def _test_ai_choice_stale_answer_still_stores():
+    # A rejected answer() must not stop the choice from being stored.
+    client = _mock_client()
+    ctx = FakeContext(client)
+    msg = FakeMessage()
+    await on_ai_choice(_update(query=StaleQuery("ai:deepseek", message=msg)),
+                       ctx)
+    assert ctx.user_data["ai_provider"] == "deepseek"
+    assert ctx.user_data["interactive"] is True
+    assert "deepseek" in msg.edits[0]
+
+
+def test_translate_choice_stale_answer_still_stores():
+    run(_test_translate_choice_stale_answer_still_stores())
+
+
+async def _test_translate_choice_stale_answer_still_stores():
+    client = _mock_client()
+    ctx = FakeContext(client)
+    msg = FakeMessage()
+    await on_translate_choice(
+        _update(query=StaleQuery("tr:fa", message=msg)), ctx)
+    assert ctx.user_data["translate"] is True
+    assert ctx.user_data["translate_lang"] == "fa"
+    assert msg.edits == ["ترجمه روشن شد: فارسی"]
 
 
 def test_ai_settings_flow_through_to_upload():
