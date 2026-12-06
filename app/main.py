@@ -5,7 +5,7 @@ text (exact, all languages), all images, tables and charts as faithful
 structured data (JSON + ZIP with full.txt, document.md, tables/*.csv,
 images/*). Scanned PDF pages are OCR'd (Tesseract, fas+eng).
 
-Limits: 100 MB upload, 500 pages/file. Jobs live on disk under
+Limits: 100 MB upload, 2000 pages/file. Jobs live on disk under
 JOBS_DIR (one folder per job: input file, extracted.json, book.html,
 full.txt, document.md, document.docx, tables/*.csv, images/*, plus a
 job.json with the job's status). On startup the jobs registry is

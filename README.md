@@ -31,7 +31,7 @@
 
 ## محدودیت‌ها (نسخهٔ ۱)
 
-- حداکثر **۱۰۰ مگابایت** و **۵۰۰ صفحه** برای هر فایل.
+- حداکثر **۱۰۰ مگابایت** و **۲۰۰۰ صفحه** برای هر فایل.
 - فایل‌ها و نتایج **۲ ساعت** بعد حذف می‌شوند. بدون دیتابیس و بدون احراز هویت (دموی عمومی).
 - Word قدیمی (`.doc` باینری) پشتیبانی نمی‌شود — اول آن را به `.docx` تبدیل کنید (Word یا LibreOffice).
 
@@ -152,7 +152,7 @@ summarizing, no rewriting — for reuse in websites, mobile apps and programs.
   line geometry against the text column, DOCX/EPUB/HTML keep the source's
   native styles, and `book.html` applies them so each rendered page mirrors
   the original.
-- **Limits (v1):** 100 MB upload, 500 pages/file. Jobs auto-delete after 2 h.
+- **Limits (v1):** 100 MB upload, 2000 pages/file. Jobs auto-delete after 2 h.
   No DB, no auth (public demo). Legacy binary `.doc` is out of scope — convert
   to `.docx` first.
 

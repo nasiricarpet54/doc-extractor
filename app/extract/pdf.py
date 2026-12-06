@@ -70,6 +70,19 @@ MIN_IMAGE_BBOX_AREA = 9.0  # square points
 # formats browsers can show directly -> keep original bytes
 BROWSER_FORMATS = {"jpeg", "jpg", "png", "gif", "webp"}
 
+# Hard page cap per PDF. 2000 covers essentially any single textbook
+# (school / university books are typically 300-900 pages) while the
+# 100 MB upload cap stays the binding resource limit. Memory scales
+# ~linearly and modestly with pages: the 120-page acceptance book
+# produced ~8.4 KB of extracted JSON per page (~17 MB at 2000 pages),
+# and the expensive work (pdfplumber tables, OCR, image handling) is
+# per-page / per-10-page-chunk, not per-book — that book's measured
+# peak RSS was ~541 MB on a 1 GB container, and extractions run one
+# at a time (MAX_WORKERS=1 in app/main.py), so a 2000-page book stays
+# inside the container. A 2000-page fully-scanned book will be slow
+# (OCR per page) but must not be refused outright.
+MAX_PDF_PAGES = 2000
+
 
 # ---------------------------------------------------------------- OCR helpers
 
@@ -1383,8 +1396,10 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
     images_dir.mkdir(parents=True, exist_ok=True)
     doc = pymupdf.open(path)
     n_pages = len(doc)
-    if n_pages > 500:
-        raise ValueError("PDF has more than 500 pages (limit 500)")
+    if n_pages > MAX_PDF_PAGES:
+        raise ValueError(
+            f"PDF has more than {MAX_PDF_PAGES} pages "
+            f"(limit {MAX_PDF_PAGES})")
 
     # --- global pass: collect every soft-mask xref so masks are never emitted
     smask_xrefs: set[int] = set()
