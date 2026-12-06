@@ -369,7 +369,7 @@ async function poll() {
     statusJson = j;
     if (j.status === 'error') { errorEl.textContent = 'خطا در استخراج: ' + (j.error || 'نامشخص'); progressWrap.style.display = 'none'; return; }
     barFill.style.width = Math.round((j.progress || 0) * 100) + '%';
-    statusEl.textContent = j.status === 'done' ? 'تمام شد.' : 'در حال استخراج… ' + Math.round((j.progress || 0) * 100) + '٪';
+    statusEl.textContent = j.status === 'done' ? 'تمام شد.' : j.status === 'downloading' ? 'در حال دانلود لینک…' : 'در حال استخراج… ' + Math.round((j.progress || 0) * 100) + '٪';
     if (j.status === 'done') break;
     await new Promise(r => setTimeout(r, 1200));
   }

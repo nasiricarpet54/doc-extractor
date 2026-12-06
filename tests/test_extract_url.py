@@ -9,6 +9,7 @@ production). The rejection tests run WITHOUT it.
 
 from __future__ import annotations
 
+import asyncio
 import ssl
 import subprocess
 import threading
@@ -51,6 +52,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/loop")
             self.end_headers()
+        elif self.path == "/slow":
+            # a slow host: the first byte arrives after 5 s. The endpoint
+            # must return the job id at once, not wait for the download.
+            time.sleep(5)
+            data = (SAMPLES / "sample_fa.pdf").read_bytes()
+            self._send(200, "application/pdf", data)
         else:
             self.send_response(404)
             self.end_headers()
@@ -85,6 +92,24 @@ def _extract_url_and_wait(client, url, timeout=120):
             raise AssertionError(f"job failed: {s}")
         time.sleep(0.5)
     raise AssertionError("job timed out")
+
+
+def _extract_url_expect_error(client, url, timeout=120):
+    """A link whose failure is found only during the download (bad
+    content-type, redirect loop): the POST returns 200 at once and the
+    job goes to "error" with a Persian reason."""
+    r = client.post("/api/extract-url", json={"url": url})
+    assert r.status_code == 200, r.text
+    job_id = r.json()["job_id"]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = client.get(f"/api/jobs/{job_id}").json()
+        if s["status"] == "error":
+            return s.get("error") or ""
+        if s["status"] == "done":
+            raise AssertionError(f"job unexpectedly succeeded: {s}")
+        time.sleep(0.5)
+    raise AssertionError("job never errored")
 
 
 def _all_text(result: dict) -> str:
@@ -188,16 +213,50 @@ def test_url_rejects_unresolvable_host(client):
 
 def test_url_rejects_image_content_type(client, server_url, monkeypatch):
     monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
-    r = client.post("/api/extract-url", json={"url": server_url + "/pic.png"})
-    assert r.status_code == 400
-    assert "PDF" in r.json()["detail"]
+    err = _extract_url_expect_error(client, server_url + "/pic.png")
+    assert "PDF" in err
 
 
 def test_url_rejects_redirect_loop(client, server_url, monkeypatch):
     monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
-    r = client.post("/api/extract-url", json={"url": server_url + "/loop"})
-    assert r.status_code == 400
-    assert "۵" in r.json()["detail"] or "هدایت" in r.json()["detail"]
+    err = _extract_url_expect_error(client, server_url + "/loop")
+    assert "۵" in err or "هدایت" in err
+
+
+def test_url_returns_immediately_for_slow_host(client, server_url,
+                                               monkeypatch, tmp_path):
+    # The endpoint must not wait for the download: with a 5 s-slow host
+    # it returns the job id in well under 5 s. The endpoint is called
+    # directly here because TestClient waits for background tasks before
+    # returning (in production, uvicorn sends the response first).
+    import app.main as main_mod
+    from fastapi import BackgroundTasks
+
+    monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(main_mod, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(main_mod, "BASE_DIR", tmp_path)
+
+    async def _call():
+        t0 = time.time()
+        res = await main_mod.extract_url_endpoint(
+            main_mod.UrlRequest(url=server_url + "/slow"),
+            BackgroundTasks())
+        return res, time.time() - t0
+
+    res, elapsed = asyncio.run(_call())
+    assert elapsed < 4.0, "endpoint waited for the download"
+    job_id = res["job_id"]
+    assert client.get(f"/api/jobs/{job_id}").json()["status"] \
+        == "downloading"
+    main_mod.jobs.clear()
+
+    # and the full flow still finishes afterwards (through the API)
+    job_id = _extract_url_and_wait(client, server_url + "/slow")
+    result = client.get(f"/api/jobs/{job_id}/result").json()
+    assert result["stats"]["pages"] == 2
+    assert FA_TITLE in _all_text(result)
 
 
 # ---------------------------------------------------------------- https regression

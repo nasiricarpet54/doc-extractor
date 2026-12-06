@@ -31,6 +31,7 @@ import os
 import shutil
 import threading
 import time
+import urllib.parse
 import uuid
 import zipfile
 from pathlib import Path
@@ -48,7 +49,8 @@ from app.ai_provider import (AIProviderError, configured_providers,
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.extract import SUPPORTED, extract_file
-from app.fetch_url import UrlFetchError, fetch_url_to_file
+from app.fetch_url import (UrlFetchError, _resolve_public_ips,
+                             _validate_url, fetch_url_to_file)
 from app.render_book import write_book_html
 from app.render_docx import write_document_docx
 
@@ -478,31 +480,88 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
     return {"job_id": job_id}
 
 
+def _run_url_extraction(job_id: str, url: str,
+                        custom_provider: dict | None = None,
+                        preset_api_key: str | None = None):
+    """Download a link in the background, then run the normal extraction.
+
+    The endpoint returns the job id immediately, so a slow host
+    (chap.sch.ir serves ~60 KB/s) can take as long as it needs: the
+    download is bounded only by DOWNLOAD_TIMEOUT, never by the
+    request/proxy timeout. A download failure becomes the job's error
+    status — the panel and the bot both poll for it."""
+    d = _job_dir(job_id)
+    try:
+        downloaded, filename = fetch_url_to_file(url, d)
+    except UrlFetchError as exc:
+        _set(job_id, status="error", error=str(exc))
+        try:
+            (d / "download.bin").unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    ext = Path(filename).suffix.lower()
+    if ext not in SUPPORTED:
+        _set(job_id, status="error",
+             error="نوع فایل این لینک پشتیبانی نمی‌شود — فقط این‌ها: "
+                   "PDF ،DOCX ،EPUB ،HTML ،TXT ،MD.")
+        return
+    input_path = d / ("input" + ext)
+    downloaded.replace(input_path)
+    _set(job_id, filename=filename)
+    _run_extraction(job_id, filename, input_path,
+                    custom_provider, preset_api_key)
+
+
+def _create_url_job(url: str, background_tasks: BackgroundTasks,
+                    save_to_exam: bool, grade: str, subject: str,
+                    interactive: bool, ai_provider: str,
+                    translate: bool, translate_lang: str,
+                    custom_provider: dict | None,
+                    preset_api_key: str | None) -> str:
+    """Create a link job (status "downloading") and start its download.
+
+    Mirrors _start_job's registry entry; the filename is a placeholder
+    from the URL until the download names the real file."""
+    job_id = uuid.uuid4().hex[:12]
+    d = _job_dir(job_id)
+    d.mkdir(parents=True, exist_ok=True)
+    filename = urllib.parse.unquote(
+        urllib.parse.urlparse(url).path.rstrip("/").split("/")[-1]) or "link"
+    with jobs_lock:
+        jobs[job_id] = {"job_id": job_id, "filename": filename,
+                        "status": "downloading", "progress": 0.0,
+                        "created_at": time.time(),
+                        "save_to_exam": save_to_exam,
+                        "grade": grade, "subject": subject,
+                        "interactive": interactive,
+                        "ai_provider": ai_provider,
+                        "translate": translate,
+                        "translate_lang": translate_lang}
+    _save_job_meta(job_id)
+    background_tasks.add_task(_run_url_extraction, job_id, url,
+                              custom_provider, preset_api_key)
+    return job_id
+
+
 @app.post("/api/extract-url")
 async def extract_url_endpoint(payload: UrlRequest,
                                background_tasks: BackgroundTasks):
     """Extract a document from a link (same pipeline and job flow as upload).
 
-    The download runs in a worker thread so the event loop stays free.
+    Only fast validation happens here (URL shape + DNS and public-IP
+    check); the download itself runs in a background task and the job
+    id is returned immediately, so a slow host cannot time the request
+    out. The panel and the bot poll the job status ("downloading"
+    while the file arrives, "error" with a Persian reason if it fails).
     """
-    job_id = uuid.uuid4().hex[:12]
-    d = _job_dir(job_id)
-    d.mkdir(parents=True, exist_ok=True)
     _require_exam_fields(payload.save_to_exam, payload.grade,
                          payload.subject)
     try:
-        downloaded, filename = await asyncio.to_thread(
-            fetch_url_to_file, payload.url, d)
+        parsed = _validate_url(payload.url)
+        await asyncio.to_thread(_resolve_public_ips, parsed.hostname)
     except UrlFetchError as exc:
-        shutil.rmtree(d, ignore_errors=True)
         raise HTTPException(400, str(exc)) from None
-    ext = Path(filename).suffix.lower()
-    if ext not in SUPPORTED:
-        shutil.rmtree(d, ignore_errors=True)
-        raise HTTPException(400, "نوع فایل این لینک پشتیبانی نمی‌شود — فقط این‌ها: "
-                                 "PDF ،DOCX ،EPUB ،HTML ،TXT ،MD.")
-    input_path = d / ("input" + ext)
-    downloaded.replace(input_path)
     if payload.translate_lang not in LANG_NAMES:
         payload.translate_lang = "fa"
     # same one-off keys as the upload flow (in-memory only)
@@ -517,15 +576,15 @@ async def extract_url_endpoint(payload: UrlRequest,
                            "model": payload.ai_custom_model.strip()}
     elif payload.ai_api_key.strip():
         preset_api_key = payload.ai_api_key.strip()
-    _start_job(filename, input_path, background_tasks,
-               payload.save_to_exam, payload.grade.strip(),
-               payload.subject.strip(),
-               interactive=payload.interactive,
-               ai_provider=payload.ai_provider.strip(),
-               translate=payload.translate,
-               translate_lang=payload.translate_lang,
-               custom_provider=custom_provider,
-               preset_api_key=preset_api_key)
+    job_id = _create_url_job(payload.url, background_tasks,
+                             payload.save_to_exam, payload.grade.strip(),
+                             payload.subject.strip(),
+                             interactive=payload.interactive,
+                             ai_provider=payload.ai_provider.strip(),
+                             translate=payload.translate,
+                             translate_lang=payload.translate_lang,
+                             custom_provider=custom_provider,
+                             preset_api_key=preset_api_key)
     return {"job_id": job_id}
 
 

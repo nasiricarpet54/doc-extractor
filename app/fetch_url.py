@@ -1,7 +1,7 @@
 """Download a document from a URL, with SSRF guards (the app is public).
 
 Rules:
-- Only http/https, only ports 80/443, max 5 redirects, 280 s total timeout,
+- Only http/https, only ports 80/443, max 5 redirects, 30 min total timeout,
   max 100 MB download (same limit as uploads).
 - SSRF guard: the hostname is resolved and EVERY resolved address must be a
   public IP — private / loopback / link-local / reserved ranges are blocked.
@@ -35,9 +35,11 @@ import urllib.parse
 from pathlib import Path
 
 MAX_BYTES = 100 * 1024 * 1024
-# 280 s: a large book on a slow host needs more than a minute, and the
-# edge proxy drops the request at ~300 s — fail cleanly just before it.
-DOWNLOAD_TIMEOUT = 280
+# 30 min: the endpoint returns the job id immediately now, so no
+# request/proxy timeout applies to the download — it runs in a
+# background task. The budget covers the worst allowed case: a 100 MB
+# file from a ~60 KB/s host (measured on chap.sch.ir, 2026-12-06).
+DOWNLOAD_TIMEOUT = 1800
 MAX_REDIRECTS = 5
 MAX_URL_LENGTH = 2048
 
@@ -285,7 +287,8 @@ def fetch_url_to_file(url: str, dest_dir: Path,
                 while True:
                     if time.monotonic() > deadline:
                         raise UrlFetchError(
-                            "دانلود لینک بیشتر از ۶۰ ثانیه طول کشید.")
+                            "دانلود لینک بیش از حد طول کشید؛ سرور لینک "
+                            "خیلی کند است.")
                     chunk = resp.read(64 * 1024)
                     if not chunk:
                         break
