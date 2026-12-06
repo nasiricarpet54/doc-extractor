@@ -132,8 +132,8 @@ def _validate_url(url: str) -> urllib.parse.ParseResult:
         raise UrlFetchError("لینک نباید نام کاربری و رمز داشته باشد.")
     if not hostname:
         raise UrlFetchError("لینک معتبر نیست — نام هاست ندارد.")
-    if port not in (80, 443) and not _allow_private():
-        raise UrlFetchError("فقط پورت‌های ۸۰ و ۴۴۳ مجاز هستند.")
+    if port not in (80, 443, 8000) and not _allow_private():
+        raise UrlFetchError("فقط پورت‌های ۸۰، ۴۴۳ و ۸۰۰۰ مجاز هستند.")
     return parsed
 
 

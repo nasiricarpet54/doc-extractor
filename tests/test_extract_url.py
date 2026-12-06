@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.fetch_url import fetch_url_to_file
+from app.fetch_url import UrlFetchError, _validate_url, fetch_url_to_file
 from app.main import app
 from tests.make_samples import FA_TITLE, SAMPLES
 
@@ -170,6 +170,14 @@ def test_url_rejects_bad_port(client):
     r = client.post("/api/extract-url",
                     json={"url": "http://127.0.0.1:9999/x.pdf"})
     assert r.status_code == 400
+
+
+def test_url_allows_port_8000():
+    # Port 8000 passes validation (public host; DNS is not reached here).
+    _validate_url("http://example.com:8000/x.pdf")
+    _validate_url("https://example.com:8000/x.pdf")
+    with pytest.raises(UrlFetchError):
+        _validate_url("http://example.com:9999/x.pdf")
 
 
 def test_url_rejects_unresolvable_host(client):
