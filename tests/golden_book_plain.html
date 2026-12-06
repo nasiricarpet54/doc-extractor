@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>کتاب آزمون — کتاب</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;700;900&display=swap">
+<style>
+  :root { --ink:#1f2937; --muted:#6b7280; --accent:#0e4d3c; --gold:#c6a15b; --line:#e5e0d8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Vazirmatn",Tahoma,Arial,sans-serif; background:#f7f5f0; color:var(--ink); line-height:2; }
+  .topbar { position:sticky; top:0; z-index:10; background:var(--accent); color:#fff;
+             display:flex; gap:10px; align-items:center; padding:10px 16px; flex-wrap:wrap; }
+  .topbar .title { font-weight:700; flex:1; min-width:200px; }
+  .topbar button, .topbar input { font-family:inherit; border:0; border-radius:8px; padding:7px 12px; font-size:14px; }
+  .topbar button { background:var(--gold); color:#222; cursor:pointer; font-weight:700; }
+  .topbar input { width:80px; text-align:center; }
+  .topbar .count { font-size:13px; opacity:.85; }
+  .toc { background:#fff; border-bottom:1px solid var(--line); padding:14px 20px; }
+  .toc h2 { margin:0 0 8px; font-size:16px; color:var(--accent); }
+  .toc-item { display:block; padding:3px 0; color:var(--ink); text-decoration:none; font-size:14px; }
+  .toc-item:hover { color:var(--accent); }
+  .toc-item.lvl2 { padding-right:18px; } .toc-item.lvl3 { padding-right:36px; }
+  .toc-pg { display:inline-block; min-width:34px; color:var(--muted); font-size:12px; }
+  main { max-width:820px; margin:0 auto; padding:20px 16px 80px; }
+  .page { background:#fff; border:1px solid var(--line); border-radius:14px;
+          padding:28px 30px; margin-bottom:28px; box-shadow:0 2px 10px rgba(0,0,0,.05); }
+  .page-badge { display:inline-block; background:var(--accent); color:#fff; font-size:13px;
+                font-weight:700; border-radius:20px; padding:3px 14px; margin-bottom:14px; }
+  h1 { font-size:24px; color:var(--accent); } h2 { font-size:20px; } h3 { font-size:17px; }
+  p { font-size:16px; margin:10px 0; text-align:justify; }
+  .para { margin:10px 0; }
+  .para .line { display:block; }
+  figure { margin:20px 0; text-align:center; }
+  figure img { max-width:100%; border-radius:10px; border:1px solid var(--line); }
+  .img-wrap { display:inline-block; position:relative; line-height:0; max-width:100%; }
+  .img-wrap img { display:block; }
+  .lbls { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  .lbls text { font-family:"Vazirmatn",Tahoma,Arial,sans-serif; }
+  figcaption { font-size:12px; color:var(--muted); margin-top:6px; }
+  .tbl-wrap { overflow-x:auto; margin:14px 0; }
+  table { border-collapse:collapse; width:100%; font-size:14px; line-height:1.8; }
+  th, td { border:1px solid #ccc; padding:6px 10px; text-align:right; }
+  th { background:#f0ede6; }
+  .notice { background:#fef3c7; border:1px solid #f59e0b; color:#92400e; border-radius:10px;
+            padding:14px 18px; text-align:center; font-weight:700; }
+  .muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <span class="title">کتاب آزمون</span>
+  <span class="count">3 صفحه • 100 کلمه • 2 تصویر • 1 جدول</span>
+  <button onclick="goPage(currentPage()-1)">‹ صفحهٔ قبل</button>
+  <button onclick="goPage(currentPage()+1)">صفحهٔ بعد ›</button>
+  <input id="jump" type="number" min="1" placeholder="صفحه">
+  <button onclick="goPage(parseInt(document.getElementById('jump').value)||1)">برو</button>
+</div>
+<div class="toc"><h2>فهرست</h2><a class="toc-item lvl1" href="#page-1"><span class="toc-pg">1</span> فصل اوّل: محلّه‌ی ما</a>
+<a class="toc-item lvl2" href="#page-2"><span class="toc-pg">2</span> نقشه‌ی محلّه‌ی ما</a></div>
+<main>
+<section class="page" id="page-1" data-page="1">
+<div class="page-badge">صفحهٔ 1</div>
+<h1 style="text-align:center; font-size:29px; color:#1f2937; line-height:2.0; margin-bottom:8px">فصل اوّل: محلّه‌ی ما</h1>
+<p style="text-align:justify; font-size:19px; color:#1f2937; line-height:2.0; margin-bottom:8px">نقشه یعنی تصویر کوچک‌شده از یک جا است.</p>
+<div class="para" style="text-align:justify; font-size:19px; color:#1f2937; line-height:2.0; margin-bottom:8px"><span class="line" style="text-align:justify; font-size:19px; font-weight:700; color:#1f2937; line-height:2.0">راهنمای نقشه</span><span class="line" style="text-align:justify; font-size:19px; color:#1f2937; line-height:2.0">معنای رنگ‌ها را می‌گوید.</span></div>
+<div class="tbl-wrap"><table><tr><th>ماه</th><th>فروردین</th></tr><tr><td>باران</td><td>۱۳</td></tr></table></div>
+<figure><div class="img-wrap"><img loading="lazy" src="images/img_001.jpg" alt="img_001"><svg class="lbls" viewBox="0 0 400.0 300.0" preserveAspectRatio="none"><text font-size="12.0" font-weight="400" fill="#1f2937" text-anchor="middle" dominant-baseline="central"><tspan x="20.0" y="20.0">۱</tspan></text></svg></div><figcaption>تصویر img_001 — صفحهٔ 1</figcaption></figure>
+
+</section>
+<section class="page" id="page-2" data-page="2">
+<div class="page-badge">صفحهٔ 2</div>
+<h2 style="text-align:justify; font-size:19px; color:#1f2937; line-height:2.0; margin-bottom:8px">نقشه‌ی محلّه‌ی ما</h2>
+<p style="text-align:justify; font-size:19px; color:#1f2937; line-height:2.0; margin-bottom:8px">به نقشه توجّه کنید.</p>
+<p class="notice">در این صفحه متنی یافت نشد.</p>
+<figure><div class="img-wrap"><img loading="lazy" src="images/img_002.jpg" alt="img_002"></div><figcaption>تصویر img_002 — صفحهٔ 2</figcaption></figure>
+</section>
+<section class="page" id="page-3" data-page="3">
+<div class="page-badge">صفحهٔ 3</div>
+<p style="text-align:justify; font-size:19px; color:#1f2937; line-height:2.0; margin-bottom:8px">استان ما شهرهای زیادی دارد.</p>
+</section>
+</main>
+<script>
+function pages() { return [...document.querySelectorAll('.page')].map(s => +s.dataset.page); }
+function currentPage() {
+  const mid = window.scrollY + window.innerHeight / 2;
+  let cur = pages()[0] || 1;
+  for (const s of document.querySelectorAll('.page')) {
+    if (s.offsetTop <= mid) cur = +s.dataset.page;
+  }
+  return cur;
+}
+function goPage(n) {
+  const all = pages();
+  if (!all.length) return;
+  n = Math.max(all[0], Math.min(all[all.length-1], n));
+  const el = document.getElementById('page-' + n);
+  if (el) el.scrollIntoView({ behavior: 'smooth' });
+}
+document.getElementById('jump').addEventListener('keydown', e => {
+  if (e.key === 'Enter') goPage(parseInt(e.target.value) || 1);
+});
+</script>
+</body>
+</html>

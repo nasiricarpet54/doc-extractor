@@ -40,6 +40,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app.ai_generate import LANG_NAMES, generate_concepts, translate_book
+from app.ai_provider import (AIProviderError, configured_providers,
+                             default_provider, list_providers,
+                             resolve_provider)
+from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.extract import SUPPORTED, extract_file
 from app.fetch_url import UrlFetchError, fetch_url_to_file
@@ -140,7 +145,9 @@ def _rehydrate_job(job_id: str) -> dict | None:
     else:
         return None
     # exam-save choice survives a restart like the rest of the job meta
-    for key in ("save_to_exam", "grade", "subject", "exam"):
+    for key in ("save_to_exam", "grade", "subject", "exam",
+                "interactive", "ai_provider", "translate", "translate_lang",
+                "ai", "translation"):
         if key in meta:
             entry[key] = meta[key]
     with jobs_lock:
@@ -191,14 +198,31 @@ def _progress(job_id: str):
     return cb
 
 
-def _write_outputs(job_id: str, result: dict) -> None:
+def _write_outputs(job_id: str, result: dict,
+                   concepts: dict | None = None,
+                   translation: dict | None = None,
+                   chapters: list[dict] | None = None) -> None:
     """Write extracted.json, full.txt, document.md, book.html,
-    document.docx, tables/*.csv."""
+    document.docx, tables/*.csv — plus concepts.json and translated.txt
+    when the interactive layer produced them."""
     d = _job_dir(job_id)
     (d / "extracted.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_book_html(result, d)
+    write_book_html(result, d, concepts=concepts, translation=translation,
+                    chapters=chapters)
     write_document_docx(result, d)
+    if concepts:
+        (d / "concepts.json").write_text(
+            json.dumps(concepts, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    if translation:
+        parts: list[str] = []
+        pages = {int(k): v for k, v in (translation.get("pages") or {}).items()}
+        for pno in sorted(pages):
+            parts.append(f"\n===== Page {pno} =====\n")
+            parts.append(str(pages[pno]) + "\n")
+        (d / "translated.txt").write_text("\n".join(parts),
+                                           encoding="utf-8")
 
     txt_parts: list[str] = []
     md_parts: list[str] = []
@@ -250,7 +274,7 @@ def _build_zip(job_id: str) -> Path:
     zpath = d / "output.zip"
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in ("extracted.json", "full.txt", "document.md",
-                     "book.html", "document.docx"):
+                     "book.html", "document.docx", "translated.txt"):
             p = d / name
             if p.exists():
                 zf.write(p, name)
@@ -261,11 +285,15 @@ def _build_zip(job_id: str) -> Path:
     return zpath
 
 
-def _run_extraction(job_id: str, filename: str, input_path: Path):
+def _run_extraction(job_id: str, filename: str, input_path: Path,
+                    custom_provider: dict | None = None):
     # one extraction at a time (see MAX_WORKERS): a full book already
     # takes most of a 1 GB container, and two at once would OOM it.
     # The result itself is NOT kept in memory — it lives in
     # extracted.json on disk and job_result reads it from there.
+    # custom_provider (a one-off custom AI key) arrives here as a plain
+    # background-task argument only: it is never written to the job
+    # dict, job.json, or any log.
     with _extraction_semaphore:
         try:
             _set(job_id, status="processing", progress=0.0)
@@ -274,7 +302,48 @@ def _run_extraction(job_id: str, filename: str, input_path: Path):
             # extractors name the result after the saved input file ("input.pdf");
             # show the real file name instead.
             result["filename"] = filename
-            _write_outputs(job_id, result)
+            # --- interactive layer (best effort: any failure here only
+            # drops the interactive extras, never the extraction) ---
+            concepts = None
+            translation = None
+            chapters = None
+            ai_summary = None
+            translation_summary = None
+            job = _get_job(job_id) or {}
+            if job.get("interactive", True):
+                try:
+                    provider = resolve_provider(
+                        job.get("ai_provider") or "", custom_provider)
+                except AIProviderError:
+                    provider = None
+                if provider is not None:
+                    try:
+                        chapters = split_chapters(result)
+                        concepts = generate_concepts(provider, result,
+                                                     chapters)
+                        if job.get("translate"):
+                            lang = job.get("translate_lang") or "fa"
+                            if lang not in LANG_NAMES:
+                                lang = "fa"
+                            translation = translate_book(
+                                provider, result, chapters, lang)
+                        ai_summary = {
+                            "concepts": len((concepts or {}).get("concepts") or {}),
+                            "chapters": len(chapters or []),
+                            "provider": provider.id,
+                        }
+                        translation_summary = {
+                            "available": bool(translation),
+                            "lang": (translation or {}).get("lang"),
+                        }
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "interactive generation failed for job %s",
+                            job_id)
+                        concepts = None
+                        translation = None
+            _write_outputs(job_id, result, concepts=concepts,
+                           translation=translation, chapters=chapters)
             _build_zip(job_id)
             job = _get_job(job_id) or {}
             if job.get("save_to_exam"):
@@ -293,7 +362,8 @@ def _run_extraction(job_id: str, filename: str, input_path: Path):
                             "error": "ساخت بستهٔ آزمون ناموفق بود؛ استخراج "
                                      "کامل است و می‌توانید دوباره تلاش کنید."}
                 _set(job_id, exam=exam)
-            _set(job_id, status="done", progress=1.0)
+            _set(job_id, status="done", progress=1.0,
+                 ai=ai_summary, translation=translation_summary)
         except Exception as exc:  # noqa: BLE001
             _set(job_id, status="error", error=str(exc))
 
@@ -301,11 +371,16 @@ def _run_extraction(job_id: str, filename: str, input_path: Path):
 def _start_job(filename: str, input_path: Path,
                background_tasks: BackgroundTasks,
                save_to_exam: bool = False, grade: str = "",
-               subject: str = "") -> str:
+               subject: str = "",
+               interactive: bool = True, ai_provider: str = "",
+               translate: bool = False, translate_lang: str = "fa",
+               custom_provider: dict | None = None) -> str:
     """Create a job for an already-saved input file and start extraction.
 
     The job id is the input file's parent directory name, so the caller
     creates the job dir first and saves the input inside it.
+    ``custom_provider`` (a one-off custom AI key) is passed through to
+    the background task only — never stored in the job dict or job.json.
     """
     job_id = input_path.parent.name
     with jobs_lock:
@@ -313,9 +388,14 @@ def _start_job(filename: str, input_path: Path,
                         "status": "queued", "progress": 0.0,
                         "created_at": time.time(),
                         "save_to_exam": save_to_exam,
-                        "grade": grade, "subject": subject}
+                        "grade": grade, "subject": subject,
+                        "interactive": interactive,
+                        "ai_provider": ai_provider,
+                        "translate": translate,
+                        "translate_lang": translate_lang}
     _save_job_meta(job_id)
-    background_tasks.add_task(_run_extraction, job_id, filename, input_path)
+    background_tasks.add_task(_run_extraction, job_id, filename, input_path,
+                              custom_provider)
     return job_id
 
 
@@ -324,6 +404,10 @@ class UrlRequest(BaseModel):
     save_to_exam: bool = False
     grade: str = ""
     subject: str = ""
+    interactive: bool = True
+    ai_provider: str = ""
+    translate: bool = False
+    translate_lang: str = "fa"
 
 
 def _require_exam_fields(save_to_exam: bool, grade: str, subject: str):
@@ -339,7 +423,14 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                            file: UploadFile = File(...),
                            save_to_exam: bool = Form(False),
                            grade: str = Form(""),
-                           subject: str = Form("")):
+                           subject: str = Form(""),
+                           interactive: bool = Form(True),
+                           ai_provider: str = Form(""),
+                           ai_custom_base_url: str = Form(""),
+                           ai_custom_api_key: str = Form(""),
+                           ai_custom_model: str = Form(""),
+                           translate: bool = Form(False),
+                           translate_lang: str = Form("fa")):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in SUPPORTED:
         raise HTTPException(400, f"Unsupported file type: {ext or '(none)'} — "
@@ -353,8 +444,21 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
     d.mkdir(parents=True, exist_ok=True)
     input_path = d / ("input" + ext)
     input_path.write_bytes(data)
+    # a custom AI key for this one extraction only: in-memory, never
+    # stored, never logged
+    custom_provider = None
+    if ai_provider.strip() == "custom" and ai_custom_base_url.strip() \
+            and ai_custom_api_key.strip() and ai_custom_model.strip():
+        custom_provider = {"base_url": ai_custom_base_url.strip(),
+                           "api_key": ai_custom_api_key.strip(),
+                           "model": ai_custom_model.strip()}
+    if translate_lang not in LANG_NAMES:
+        translate_lang = "fa"
     _start_job(file.filename, input_path, background_tasks,
-               save_to_exam, grade.strip(), subject.strip())
+               save_to_exam, grade.strip(), subject.strip(),
+               interactive=interactive, ai_provider=ai_provider.strip(),
+               translate=translate, translate_lang=translate_lang,
+               custom_provider=custom_provider)
     return {"job_id": job_id}
 
 
@@ -383,10 +487,28 @@ async def extract_url_endpoint(payload: UrlRequest,
                                  "PDF ،DOCX ،EPUB ،HTML ،TXT ،MD.")
     input_path = d / ("input" + ext)
     downloaded.replace(input_path)
+    if payload.translate_lang not in LANG_NAMES:
+        payload.translate_lang = "fa"
     _start_job(filename, input_path, background_tasks,
                payload.save_to_exam, payload.grade.strip(),
-               payload.subject.strip())
+               payload.subject.strip(),
+               interactive=payload.interactive,
+               ai_provider=payload.ai_provider.strip(),
+               translate=payload.translate,
+               translate_lang=payload.translate_lang)
     return {"job_id": job_id}
+
+
+@app.get("/api/ai-providers")
+async def ai_providers():
+    """AI providers configured on this server (id + label only — keys
+    are never exposed). The web form fills its provider dropdown from
+    here; "custom" is always offered for a one-off key."""
+    providers = list_providers()
+    default = default_provider()
+    return {"providers": providers,
+            "default": default.id if default else None,
+            "configured": [p.id for p in configured_providers()]}
 
 
 @app.get("/api/jobs/{job_id}")
@@ -398,7 +520,10 @@ async def job_status(job_id: str):
             "status": job["status"], "progress": job["progress"],
             "error": job.get("error"),
             "save_to_exam": job.get("save_to_exam", False),
-            "exam": job.get("exam")}
+            "exam": job.get("exam"),
+            "interactive": job.get("interactive", True),
+            "ai": job.get("ai"),
+            "translation": job.get("translation")}
 
 
 @app.get("/api/jobs/{job_id}/result")
@@ -500,6 +625,22 @@ async def job_full_text(job_id: str):
         raise HTTPException(404, "متن کامل یافت نشد.")
     return FileResponse(p, media_type="text/plain; charset=utf-8",
                         filename=f"{Path(job['filename']).stem}.txt")
+
+
+@app.get("/api/jobs/{job_id}/translated.txt")
+async def job_translated_text(job_id: str):
+    """The translated full text — only when the job was started with
+    translate on and the provider produced a translation."""
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+    if job["status"] != "done":
+        raise HTTPException(409, f"Job is {job['status']}")
+    p = _job_dir(job_id) / "translated.txt"
+    if not p.exists():
+        raise HTTPException(404, "ترجمه‌ای برای این کار ساخته نشده است.")
+    return FileResponse(p, media_type="text/plain; charset=utf-8",
+                        filename=f"{Path(job['filename']).stem}-translated.txt")
 
 
 app.mount("/", StaticFiles(directory=str(BASE_DIR / "static"), html=True), name="static")

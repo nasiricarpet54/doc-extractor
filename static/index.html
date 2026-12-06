@@ -73,6 +73,31 @@
       </div>
     </div>
     <div style="margin-top:14px">
+      <label style="cursor:pointer"><input type="checkbox" id="interactiveBox" checked> کتاب تعاملی: توضیح مفاهیم با هوش مصنوعی (فهرست فصل‌ها، توضیح هر مفهوم با مثال، جابه‌جایی بین درس‌ها)</label>
+      <div id="aiFields" style="margin-top:10px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="providerSelect" style="flex:1;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px;min-width:180px"></select>
+          <label style="cursor:pointer;display:flex;align-items:center;gap:4px"><input type="checkbox" id="translateBox"> ترجمهٔ متن</label>
+          <select id="translateLangSelect" style="padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px">
+            <option value="fa" selected>فارسی</option>
+            <option value="en">English</option>
+            <option value="ar">العربية</option>
+          </select>
+        </div>
+        <div id="customFields" style="display:none;margin-top:10px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="customBaseUrl" dir="ltr" placeholder="آدرس پایه — مثلاً https://api.openai.com/v1"
+                   style="flex:1;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px;min-width:200px">
+            <input id="customModel" dir="ltr" placeholder="نام مدل"
+                   style="flex:1;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px;min-width:140px">
+          </div>
+          <input id="customApiKey" type="password" dir="ltr" placeholder="کلید API — فقط برای همین استخراج استفاده می‌شود و ذخیره نمی‌شود"
+                 style="width:100%;margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px">
+        </div>
+        <div class="muted" id="aiNote" style="margin-top:6px">توضیح مفاهیم با هوش مصنوعی ساخته می‌شود؛ متن اصلی کتاب همیشه دست‌نخورده می‌ماند. اگر روی سرور کلیدی تنظیم نشده باشد، کتاب به شکل سادهٔ همیشگی ساخته می‌شود.</div>
+      </div>
+    </div>
+    <div style="margin-top:14px">
       <div class="muted" style="margin-bottom:6px">یا لینک فایل را بدهید:</div>
       <div style="display:flex; gap:8px">
         <input type="url" id="urlInput" dir="ltr" placeholder="https://example.com/book.pdf"
@@ -101,8 +126,10 @@
       <button class="btn gold" id="dlDocx">دانلود ورد (.docx)</button>
       <button class="btn gold" id="dlJson">دانلود JSON</button>
       <button class="btn" id="dlTxt">متن کامل (TXT)</button>
+      <button class="btn" id="dlTranslated" style="display:none">ترجمه (TXT)</button>
       <button class="btn gold" id="viewBook">مشاهده به‌صورت صفحهٔ وب</button>
     </div>
+    <div class="muted" id="aiInfo" style="margin-top:8px"></div>
     <div class="tabs">
       <button class="tab active" data-tab="text">متن</button>
       <button class="tab" data-tab="tables">جدول‌ها</button>
@@ -144,12 +171,60 @@ const statusEl = document.getElementById('status');
 const errorEl = document.getElementById('error');
 const resultCard = document.getElementById('resultCard');
 const preview = document.getElementById('preview');
-let jobId = null, result = null, currentTab = 'text', examInfo = null;
+let jobId = null, result = null, currentTab = 'text', examInfo = null, lastStatus = null;
 
 const saveExamBox = document.getElementById('saveExam');
 saveExamBox.addEventListener('change', () => {
   document.getElementById('examFields').style.display = saveExamBox.checked ? 'block' : 'none';
 });
+
+// --- AI options: provider list comes from the server (keys never leave it)
+const interactiveBox = document.getElementById('interactiveBox');
+const providerSelect = document.getElementById('providerSelect');
+interactiveBox.addEventListener('change', () => {
+  document.getElementById('aiFields').style.display = interactiveBox.checked ? 'block' : 'none';
+});
+providerSelect.addEventListener('change', () => {
+  document.getElementById('customFields').style.display = providerSelect.value === 'custom' ? 'block' : 'none';
+});
+async function loadProviders() {
+  try {
+    const res = await fetch('/api/ai-providers');
+    const j = await res.json();
+    providerSelect.innerHTML = '';
+    for (const p of (j.providers || [])) {
+      const opt = document.createElement('option');
+      opt.value = p.id; opt.textContent = p.label;
+      providerSelect.appendChild(opt);
+    }
+    if (j.default) providerSelect.value = j.default;
+    if (!j.configured || !j.configured.length) {
+      // no server key: interactive stays possible only with a custom key
+      interactiveBox.checked = false;
+      document.getElementById('aiFields').style.display = 'none';
+      document.getElementById('aiNote').textContent = 'روی سرور هیچ کلید هوش مصنوعی تنظیم نشده است؛ بدون کلید، کتاب به شکل سادهٔ همیشگی ساخته می‌شود. برای کتاب تعاملی، «سفارشی» را انتخاب کنید و کلید خود را بدهید — کلید فقط برای همین استخراج استفاده می‌شود و ذخیره نمی‌شود.';
+    }
+  } catch (e) { /* providers stay empty: the book is plain */ }
+}
+loadProviders();
+
+function aiChoice() {
+  const on = interactiveBox.checked;
+  const provider = providerSelect.value || '';
+  const out = { interactive: on, ai_provider: provider,
+                translate: document.getElementById('translateBox').checked,
+                translate_lang: document.getElementById('translateLangSelect').value || 'fa' };
+  if (provider === 'custom') {
+    out.ai_custom_base_url = document.getElementById('customBaseUrl').value.trim();
+    out.ai_custom_api_key = document.getElementById('customApiKey').value.trim();
+    out.ai_custom_model = document.getElementById('customModel').value.trim();
+    if (on && (!out.ai_custom_base_url || !out.ai_custom_api_key || !out.ai_custom_model)) {
+      errorEl.textContent = 'برای هوش مصنوعی سفارشی، آدرس پایه، کلید API و نام مدل را وارد کنید.';
+      return null;
+    }
+  }
+  return out;
+}
 
 function examChoice() {
   const on = saveExamBox.checked;
@@ -176,6 +251,8 @@ async function extractFromUrl() {
   if (!url) { errorEl.textContent = 'لینک را وارد کنید.'; return; }
   const choice = examChoice();
   if (!choice) return;
+  const ai = aiChoice();
+  if (!ai) return;
   errorEl.textContent = ''; resultCard.style.display = 'none';
   progressWrap.style.display = 'block'; barFill.style.width = '5%';
   statusEl.textContent = 'در حال دانلود لینک…';
@@ -183,7 +260,7 @@ async function extractFromUrl() {
   try {
     res = await fetch('/api/extract-url', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, ...choice }) });
+      body: JSON.stringify({ url, ...choice, ...ai }) });
   } catch (e) { errorEl.textContent = 'خطا در اتصال به سرور.'; progressWrap.style.display = 'none'; return; }
   if (!res.ok) {
     const j = await res.json().catch(() => ({}));
@@ -197,12 +274,21 @@ async function extractFromUrl() {
 async function upload(file) {
   const choice = examChoice();
   if (!choice) return;
+  const ai = aiChoice();
+  if (!ai) return;
   errorEl.textContent = ''; resultCard.style.display = 'none';
   progressWrap.style.display = 'block'; barFill.style.width = '5%';
   statusEl.textContent = 'در حال آپلود ' + file.name + ' …';
   const fd = new FormData(); fd.append('file', file);
   fd.append('save_to_exam', choice.save_to_exam ? 'true' : 'false');
   fd.append('grade', choice.grade); fd.append('subject', choice.subject);
+  fd.append('interactive', ai.interactive ? 'true' : 'false');
+  fd.append('ai_provider', ai.ai_provider);
+  fd.append('translate', ai.translate ? 'true' : 'false');
+  fd.append('translate_lang', ai.translate_lang);
+  if (ai.ai_custom_base_url) fd.append('ai_custom_base_url', ai.ai_custom_base_url);
+  if (ai.ai_custom_api_key) fd.append('ai_custom_api_key', ai.ai_custom_api_key);
+  if (ai.ai_custom_model) fd.append('ai_custom_model', ai.ai_custom_model);
   let res;
   try { res = await fetch('/api/extract', { method: 'POST', body: fd }); }
   catch (e) { errorEl.textContent = 'خطا در اتصال به سرور.'; progressWrap.style.display = 'none'; return; }
@@ -228,6 +314,7 @@ async function poll() {
     await new Promise(r => setTimeout(r, 1200));
   }
   examInfo = statusJson ? statusJson.exam : null;
+  lastStatus = statusJson;
   const res = await fetch('/api/jobs/' + jobId + '/result');
   result = await res.json();
   showResult();
@@ -249,6 +336,20 @@ function showResult() {
     a.download = result.filename.replace(/\.[^.]+$/, '') + '-extracted.json'; a.click();
   };
   document.getElementById('dlTxt').onclick = () => window.open('/api/jobs/' + jobId + '/full.txt');
+  const dlTr = document.getElementById('dlTranslated');
+  if (lastStatus && lastStatus.translation && lastStatus.translation.available) {
+    dlTr.style.display = '';
+    dlTr.onclick = () => window.open('/api/jobs/' + jobId + '/translated.txt');
+  } else {
+    dlTr.style.display = 'none';
+  }
+  const aiInfo = document.getElementById('aiInfo');
+  if (lastStatus && lastStatus.ai && lastStatus.ai.concepts) {
+    aiInfo.textContent = 'کتاب تعاملی ساخته شد: ' + lastStatus.ai.concepts + ' مفهوم در '
+      + lastStatus.ai.chapters + ' فصل — در صفحهٔ کتاب، روی واژه‌های طلایی بزنید تا توضیح سادهٔ هر مفهوم را ببینید.';
+  } else {
+    aiInfo.textContent = '';
+  }
   document.getElementById('viewBook').onclick = () => window.open('/api/jobs/' + jobId + '/book.html', '_blank');
   renderTab();
   showExam();

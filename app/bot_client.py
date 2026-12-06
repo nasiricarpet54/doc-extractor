@@ -100,14 +100,20 @@ class ExtractorClient:
     # -- submission ------------------------------------------------------
     async def upload_file(self, filename: str, data: bytes,
                           save_to_exam: bool = False, grade: str = "",
-                          subject: str = "") -> str:
+                          subject: str = "", interactive: bool = True,
+                          ai_provider: str = "", translate: bool = False,
+                          translate_lang: str = "fa") -> str:
         """POST /api/extract -> job_id. Raises ExtractorError on failure."""
         try:
             resp = await self._client.post(
                 "/api/extract",
                 files={"file": (filename, data)},
                 data={"save_to_exam": "true" if save_to_exam else "false",
-                      "grade": grade, "subject": subject},
+                      "grade": grade, "subject": subject,
+                      "interactive": "true" if interactive else "false",
+                      "ai_provider": ai_provider,
+                      "translate": "true" if translate else "false",
+                      "translate_lang": translate_lang},
             )
         except httpx.HTTPError as exc:
             raise ExtractorError("ارتباط با سرور استخراج برقرار نشد. "
@@ -117,19 +123,38 @@ class ExtractorClient:
         return resp.json()["job_id"]
 
     async def extract_url(self, url: str, save_to_exam: bool = False,
-                          grade: str = "", subject: str = "") -> str:
+                          grade: str = "", subject: str = "",
+                          interactive: bool = True, ai_provider: str = "",
+                          translate: bool = False,
+                          translate_lang: str = "fa") -> str:
         """POST /api/extract-url -> job_id. Raises ExtractorError on failure."""
         try:
             resp = await self._client.post(
                 "/api/extract-url",
                 json={"url": url, "save_to_exam": save_to_exam,
-                      "grade": grade, "subject": subject})
+                      "grade": grade, "subject": subject,
+                      "interactive": interactive, "ai_provider": ai_provider,
+                      "translate": translate,
+                      "translate_lang": translate_lang})
         except httpx.HTTPError as exc:
             raise ExtractorError("ارتباط با سرور استخراج برقرار نشد. "
                                  "لطفاً چند دقیقهٔ دیگر دوباره تلاش کنید.") from exc
         if resp.status_code != 200:
             raise ExtractorError(_api_error(resp))
         return resp.json()["job_id"]
+
+    async def get_providers(self) -> list[dict]:
+        """Server-configured AI providers (id + label only, no keys).
+        The bot offers these in /ai — it never asks for a key."""
+        try:
+            resp = await self._client.get("/api/ai-providers")
+        except httpx.HTTPError as exc:
+            raise ExtractorError("ارتباط با سرور استخراج برقرار نشد.") from exc
+        if resp.status_code != 200:
+            raise ExtractorError(_api_error(resp))
+        body = resp.json()
+        return [p for p in body.get("providers", [])
+                if p.get("id") != "custom"]
 
     # -- polling ---------------------------------------------------------
     async def get_status(self, job_id: str) -> dict:
@@ -204,6 +229,20 @@ class ExtractorClient:
             raise ExtractorError(_api_error(resp))
         return resp.content
 
+    async def download_translated(self, job_id: str) -> bytes | None:
+        """The translated full text. Returns None (404) when the job was
+        not translated — callers skip it gracefully."""
+        try:
+            resp = await self._client.get(
+                f"/api/jobs/{job_id}/translated.txt")
+        except httpx.HTTPError as exc:
+            raise ExtractorError("ارتباط با سرور استخراج برقرار نشد.") from exc
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise ExtractorError(_api_error(resp))
+        return resp.content
+
     async def download_exam_bundle(self, job_id: str) -> bytes | None:
         """The per-chapter exam bundle ZIP. Returns None (404) when the job
         was not saved for the exam system or the book could not be split."""
@@ -223,6 +262,9 @@ class ExtractorClient:
 
     def download_url(self, job_id: str) -> str:
         return f"{self.base_url}/api/jobs/{job_id}/download"
+
+    def translated_url(self, job_id: str) -> str:
+        return f"{self.base_url}/api/jobs/{job_id}/translated.txt"
 
     def exam_bundle_url(self, job_id: str) -> str:
         return f"{self.base_url}/api/jobs/{job_id}/exam-bundle"
@@ -262,3 +304,20 @@ def format_summary(result: dict) -> str:
              "فایل‌ها را همین‌جا می‌فرستم؛ از دکمه‌های زیر هم می‌توانی "
              "دوباره دانلود کنی."]
     return "\n".join(lines)
+
+
+def format_ai_note(status: dict) -> str:
+    """One or two Persian lines about the interactive layer of a finished
+    job (concepts count, translation availability). Empty when the job
+    produced no interactive extras."""
+    ai = (status or {}).get("ai") or {}
+    tr = (status or {}).get("translation") or {}
+    parts: list[str] = []
+    if ai.get("concepts"):
+        parts.append(
+            f"کتاب تعاملی ساخته شد: {fmt_num(ai['concepts'])} مفهوم در "
+            f"{fmt_num(ai.get('chapters', 0))} فصل — در صفحهٔ کتاب، روی "
+            "واژه‌های طلایی بزن تا توضیح سادهٔ هر مفهوم را ببینی.")
+    if tr.get("available"):
+        parts.append("ترجمهٔ متن هم آماده است و همراه فایل‌ها می‌آید.")
+    return "\n".join(parts)

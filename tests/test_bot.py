@@ -393,7 +393,9 @@ def test_text_url_routes_to_extract_and_delivers_summary():
             await asyncio.gather(*pending)
             await asyncio.sleep(0)
         mock.extract_url.assert_awaited_once_with(
-            "https://example.com/book.pdf", False, "", "")
+            "https://example.com/book.pdf", False, "", "",
+            interactive=True, ai_provider="", translate=False,
+            translate_lang="fa")
         assert any("۱۲۰" in e and "صفحه" in e
                    for e in msg.status_msg.edits), msg.status_msg.edits
         sent_names = {name for name, _ in chat.documents}

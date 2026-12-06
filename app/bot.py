@@ -42,6 +42,7 @@ from app.bot_client import (
     ExtractorClient,
     ExtractorError,
     fmt_num,
+    format_ai_note,
     format_summary,
     is_file_url,
     receive_too_big,
@@ -67,8 +68,22 @@ HELP_TEXT = START_TEXT + """
 دستورها:
 /start — شروع و راهنما
 /help — همین راهنما
+/ai — انتخاب هوش مصنوعی کتاب تعاملی (فقط از بین هوش‌های تنظیم‌شده روی سرور)
+/translate — ترجمهٔ متن کتاب (خاموش، فارسی، انگلیسی یا عربی)
 
 فایل‌های پشتیبانی‌شده: PDF ،DOCX ،EPUB ،HTML ،TXT ،MD."""
+
+AI_NONE = ("روی سرور هیچ هوش مصنوعی‌ای تنظیم نشده است؛ کتاب به شکل سادهٔ "
+           "همیشگی ساخته می‌شود (بدون توضیح مفاهیم).")
+
+AI_PICK = ("کدام هوش مصنوعی مفاهیم کتاب را توضیح بدهد؟\n"
+           "انتخابت برای فایل‌های بعدی هم می‌ماند.")
+
+TRANSLATE_PICK = ("متن کتاب به چه زبانی ترجمه شود؟\n"
+                  "متن اصلی همیشه دست‌نخورده می‌ماند و ترجمه در صفحهٔ کتاب "
+                  "با دکمهٔ «ترجمه» دیده می‌شود؛ فایل ترجمه هم جداگانه می‌آید.")
+
+TRANSLATE_LANGS = (("fa", "فارسی"), ("en", "English"), ("ar", "العربية"))
 
 UNSUPPORTED_TYPE = ("نوع این فایل پشتیبانی نمی‌شود. فقط این‌ها: "
                     "PDF ،DOCX ،EPUB ،HTML ،TXT ،MD.")
@@ -127,6 +142,77 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(HELP_TEXT)
+
+
+def _ai_settings(context: ContextTypes.DEFAULT_TYPE) -> dict:
+    """The user's per-chat AI choices (defaults: interactive on with the
+    server default provider, no translation)."""
+    return {"interactive": context.user_data.get("interactive", True),
+            "ai_provider": context.user_data.get("ai_provider", ""),
+            "translate": context.user_data.get("translate", False),
+            "translate_lang": context.user_data.get("translate_lang", "fa")}
+
+
+async def ai_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Choose the AI provider for the interactive book — only among the
+    providers configured on the server. The bot never asks for a key
+    (a key in chat history would persist)."""
+    try:
+        providers = await _client(context).get_providers()
+    except ExtractorError as exc:
+        await update.message.reply_text(f"خطا: {exc}")
+        return
+    if not providers:
+        await update.message.reply_text(AI_NONE)
+        return
+    rows = [[InlineKeyboardButton(p["label"],
+                                  callback_data=f"ai:{p['id']}")]
+            for p in providers]
+    rows.append([InlineKeyboardButton("بدون کتاب تعاملی",
+                                      callback_data="ai:off")])
+    await update.message.reply_text(
+        AI_PICK, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def on_ai_choice(update: Update,
+                       context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    choice = query.data.split(":", 1)[1]
+    if choice == "off":
+        context.user_data["interactive"] = False
+        context.user_data["ai_provider"] = ""
+        await _safe_edit(query.message, "کتاب تعاملی خاموش شد؛ کتاب به شکل "
+                                        "سادهٔ همیشگی ساخته می‌شود.")
+        return
+    context.user_data["interactive"] = True
+    context.user_data["ai_provider"] = choice
+    await _safe_edit(query.message,
+                     f"هوش مصنوعی کتاب تعاملی انتخاب شد: {choice}")
+
+
+async def translate_cmd(update: Update,
+                        context: ContextTypes.DEFAULT_TYPE) -> None:
+    rows = [[InlineKeyboardButton("ترجمه نشود", callback_data="tr:off")]]
+    rows += [[InlineKeyboardButton(label, callback_data=f"tr:{code}")]
+             for code, label in TRANSLATE_LANGS]
+    await update.message.reply_text(
+        TRANSLATE_PICK, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def on_translate_choice(update: Update,
+                              context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    choice = query.data.split(":", 1)[1]
+    if choice == "off":
+        context.user_data["translate"] = False
+        await _safe_edit(query.message, "ترجمه خاموش شد.")
+        return
+    context.user_data["translate"] = True
+    context.user_data["translate_lang"] = choice
+    label = dict(TRANSLATE_LANGS).get(choice, choice)
+    await _safe_edit(query.message, f"ترجمه روشن شد: {label}")
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -201,16 +287,23 @@ async def _start_pending(update, context, status_msg, pending,
                          save_to_exam: bool = False, grade: str = "",
                          subject: str = "") -> None:
     """Download the pending file (or take its URL) and start extraction."""
+    ai = _ai_settings(context)
     try:
         if pending["kind"] == "file":
             tg_file = await context.bot.get_file(pending["file_id"])
             data = bytes(await tg_file.download_as_bytearray())
             job_id = await _client(context).upload_file(
-                pending["file_name"], data, save_to_exam, grade, subject)
+                pending["file_name"], data, save_to_exam, grade, subject,
+                interactive=ai["interactive"], ai_provider=ai["ai_provider"],
+                translate=ai["translate"],
+                translate_lang=ai["translate_lang"])
             filename = pending["file_name"]
         else:
             job_id = await _client(context).extract_url(
-                pending["url"], save_to_exam, grade, subject)
+                pending["url"], save_to_exam, grade, subject,
+                interactive=ai["interactive"], ai_provider=ai["ai_provider"],
+                translate=ai["translate"],
+                translate_lang=ai["translate_lang"])
             filename = pending["url"].rstrip("/").split("/")[-1] or "file"
     except ExtractorError as exc:
         await _safe_edit(status_msg, f"خطا: {exc}")
@@ -239,19 +332,48 @@ async def _run_job(update, context, status_msg, job_id: str,
                 status_msg, f"در حال استخراج… {to_fa_digits(str(pct))}٪"))
 
     try:
-        await client.wait_done(job_id, on_progress=on_progress)
+        status = await client.wait_done(job_id, on_progress=on_progress)
+        status = status or {}
         result = await client.get_result(job_id)
     except ExtractorError as exc:
         await _safe_edit(status_msg, f"خطا: {exc}")
         return
 
     summary = format_summary(result)
+    ai_note = format_ai_note(status)
+    if ai_note:
+        summary += "\n\n" + ai_note
     keyboard = _download_keyboard(client, job_id, save_to_exam)
     await _safe_edit(status_msg, summary, reply_markup=keyboard)
     await _send_outputs(update, context, status_msg, client, job_id,
                         result, filename)
+    if (status.get("translation") or {}).get("available"):
+        await _send_translated(update, context, client, job_id, filename)
     if save_to_exam:
         await _send_exam_bundle(update, context, client, job_id, filename)
+
+
+async def _send_translated(update, context, client, job_id,
+                           filename: str) -> None:
+    """Send the translated full text (404 -> skip silently)."""
+    chat = update.effective_chat
+    stem = Path(filename).stem or "extracted"
+    try:
+        data = await client.download_translated(job_id)
+    except ExtractorError as exc:
+        await chat.send_message(
+            f"دانلود ترجمه ناموفق بود: {exc}\n"
+            f"از این لینک دانلودش کن: {client.translated_url(job_id)}")
+        return
+    if data is None:
+        return
+    if send_too_big(len(data)):
+        await chat.send_message(
+            "فایل ترجمه بزرگ‌تر از ۵۰ مگابایت است؛ از این لینک دانلودش کن:\n"
+            + client.translated_url(job_id))
+    else:
+        await chat.send_document(document=io.BytesIO(data),
+                                 filename=f"{stem}-translated.txt")
 
 
 async def _send_exam_bundle(update, context, client, job_id,
@@ -436,10 +558,15 @@ def build_application(token: str, base_url: str) -> Application:
     app.bot_data["client"] = ExtractorClient(base_url)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("ai", ai_cmd))
+    app.add_handler(CommandHandler("translate", translate_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(CallbackQueryHandler(on_exam_choice, pattern=r"^exam:"))
+    app.add_handler(CallbackQueryHandler(on_ai_choice, pattern=r"^ai:"))
+    app.add_handler(CallbackQueryHandler(on_translate_choice,
+                                         pattern=r"^tr:"))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^dl:"))
     return app
 

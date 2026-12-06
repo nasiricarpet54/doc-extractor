@@ -1,0 +1,191 @@
+"""API tests for the interactive layer wiring: provider listing,
+per-job AI options, the no-key fallback, and the custom-key rule
+(a one-off custom key is never written to disk)."""
+
+from __future__ import annotations
+
+import io
+import json
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.main as main_mod
+from app.main import app
+
+TEXT = ("نقشه یعنی تصویر کوچک‌شده از یک جا است.\n"
+        "راهنمای نقشه معنای رنگ‌ها را می‌گوید.\n")
+
+
+@pytest.fixture()
+def isolated_jobs(tmp_path, monkeypatch):
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(main_mod, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(main_mod, "BASE_DIR", tmp_path)
+    yield jobs_dir
+    main_mod.jobs.clear()
+
+
+def _upload_and_wait(client, data=None, timeout=120):
+    files = {"file": ("book.txt", io.BytesIO(TEXT.encode("utf-8")),
+                      "text/plain")}
+    r = client.post("/api/extract", files=files, data=data or {})
+    assert r.status_code == 200, r.text
+    job_id = r.json()["job_id"]
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = client.get(f"/api/jobs/{job_id}").json()
+        if s["status"] == "done":
+            return job_id
+        if s["status"] == "error":
+            raise AssertionError(f"job failed: {s}")
+        time.sleep(0.5)
+    raise AssertionError("job timed out")
+
+
+def test_ai_providers_lists_configured_only(monkeypatch, isolated_jobs):
+    monkeypatch.setenv("GEMINI_API_KEY", "key-one")
+    monkeypatch.setenv("OPENAI_API_KEY", "key-two")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with TestClient(app) as client:
+        r = client.get("/api/ai-providers")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    ids = [p["id"] for p in body["providers"]]
+    assert "gemini" in ids and "openai" in ids
+    assert "deepseek" not in ids
+    assert "custom" in ids  # always offered for a one-off key
+    assert body["default"] == "gemini"
+    assert body["configured"] == ["gemini", "openai"]
+    # keys are never exposed
+    assert "key-one" not in r.text and "key-two" not in r.text
+
+
+def test_ai_providers_empty_when_no_key(monkeypatch, isolated_jobs):
+    for var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY",
+                "CUSTOM_AI_BASE_URL", "CUSTOM_AI_API_KEY",
+                "CUSTOM_AI_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    with TestClient(app) as client:
+        r = client.get("/api/ai-providers")
+    body = r.json()
+    assert [p["id"] for p in body["providers"]] == ["custom"]
+    assert body["default"] is None
+    assert body["configured"] == []
+
+
+def test_no_key_fallback_is_plain(isolated_jobs, monkeypatch):
+    """No provider configured -> extraction still works and book.html
+    is exactly the plain render (golden rule)."""
+    for var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client)
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["status"] == "done"
+        assert s["ai"] is None and s["translation"] is None
+        book = client.get(f"/api/jobs/{job_id}/book.html").text
+        assert "concepts-data" not in book
+        assert "book-translated" not in book
+        # translated.txt does not exist without a translation
+        assert client.get(f"/api/jobs/{job_id}/translated.txt").status_code == 404
+
+
+def test_interactive_wiring_with_fake_provider(isolated_jobs, monkeypatch):
+    """With a configured provider the job generates concepts + a
+    translation, book.html carries them, and the ZIP has translated.txt."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def fake_concepts(provider, result, chapters):
+        assert provider.id == "gemini"
+        return {"concepts": {
+                    "c1": {"term": "نقشه", "page": 1,
+                           "explanation": "نقشه یک تصویر کوچک‌شده است.",
+                           "example": "در خانه نقشهٔ اتاق را می‌کشیم.",
+                           "related": [], "chapter": chapters[0]["title"]}},
+                "by_chapter": [{"title": chapters[0]["title"],
+                                "start_page": chapters[0]["start_page"],
+                                "concept_ids": ["c1"]}]}
+
+    def fake_translate(provider, result, chapters, target_lang):
+        assert target_lang == "fa"
+        return {"lang": "fa", "pages": {1: "ترجمهٔ آزمایشی صفحهٔ یک."}}
+
+    monkeypatch.setattr(main_mod, "generate_concepts", fake_concepts)
+    monkeypatch.setattr(main_mod, "translate_book", fake_translate)
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(
+            client, data={"ai_provider": "gemini", "translate": "true",
+                          "translate_lang": "fa"})
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["ai"]["concepts"] == 1
+        assert s["ai"]["provider"] == "gemini"
+        assert s["translation"]["available"] is True
+        assert s["translation"]["lang"] == "fa"
+        book = client.get(f"/api/jobs/{job_id}/book.html").text
+        assert 'data-concept="c1"' in book
+        assert "book-translated" in book
+        assert "ترجمهٔ آزمایشی صفحهٔ یک." in book
+        tr = client.get(f"/api/jobs/{job_id}/translated.txt")
+        assert tr.status_code == 200
+        assert "ترجمهٔ آزمایشی صفحهٔ یک." in tr.text
+        z = client.get(f"/api/jobs/{job_id}/download")
+        names = zipfile.ZipFile(io.BytesIO(z.content)).namelist()
+        assert "translated.txt" in names
+        assert "book.html" in names
+
+
+def test_custom_key_is_never_stored(isolated_jobs, monkeypatch):
+    """A custom key supplied for one extraction is used in-memory only:
+    it must not appear in job.json, the job status, or any job file."""
+    secret = "sk-custom-SECRET-VALUE-12345"
+    calls = []
+
+    def fake_concepts(provider, result, chapters):
+        calls.append(provider)
+        return {"concepts": {}, "by_chapter": []}
+
+    monkeypatch.setattr(main_mod, "generate_concepts", fake_concepts)
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client, data={
+            "ai_provider": "custom",
+            "ai_custom_base_url": "https://example.invalid/v1",
+            "ai_custom_api_key": secret,
+            "ai_custom_model": "test-model"})
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["status"] == "done"
+        assert secret not in json.dumps(s, ensure_ascii=False)
+        job_json = (isolated_jobs / job_id / "job.json").read_text(
+            encoding="utf-8")
+        assert secret not in job_json
+        assert "sk-custom" not in job_json
+        for path in (isolated_jobs / job_id).rglob("*"):
+            if path.is_file() and path.name != "input.txt":
+                assert secret.encode() not in path.read_bytes(), path
+    # the custom provider really was the one used for the job
+    assert calls and calls[0].id == "custom"
+    assert calls[0].model == "test-model"
+
+
+def test_generation_failure_never_fails_extraction(isolated_jobs,
+                                                   monkeypatch):
+    """A provider that blows up mid-generation still leaves a complete
+    plain extraction behind."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(main_mod, "generate_concepts", boom)
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client)
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["status"] == "done"
+        assert s["ai"] is None
+        book = client.get(f"/api/jobs/{job_id}/book.html").text
+        assert "concepts-data" not in book
+        assert "نقشه" in book

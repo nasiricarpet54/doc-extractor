@@ -214,7 +214,9 @@ async def _test_exam_no_extracts_with_save_off():
     await on_exam_choice(_update(query=query), ctx)
     await _drain()
     client.upload_file.assert_awaited_once_with(
-        "book.pdf", b"%PDF-1.4 fake", False, "", "")
+        "book.pdf", b"%PDF-1.4 fake", False, "", "",
+        interactive=True, ai_provider="", translate=False,
+        translate_lang="fa")
     assert ctx.user_data.get("pending") is None
     # summary edit mentions the page count
     assert any("۱۲۰" in e or "120" in e for e in msg.edits)
@@ -247,7 +249,9 @@ async def _test_exam_yes_asks_grade_then_extracts_with_save_on():
     await on_text(update, ctx)
     await _drain()
     client.upload_file.assert_awaited_once_with(
-        "book.pdf", b"%PDF-1.4 fake", True, "چهارم", "مطالعات اجتماعی")
+        "book.pdf", b"%PDF-1.4 fake", True, "چهارم", "مطالعات اجتماعی",
+        interactive=True, ai_provider="", translate=False,
+        translate_lang="fa")
     # bundle was delivered to the chat
     assert any("بستهٔ آزمون" in s for s in update.effective_chat.sent)
     assert any(n.endswith("-exam-bundle.zip")
