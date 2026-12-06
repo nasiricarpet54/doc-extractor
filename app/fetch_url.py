@@ -1,7 +1,7 @@
 """Download a document from a URL, with SSRF guards (the app is public).
 
 Rules:
-- Only http/https, only ports 80/443, max 5 redirects, 60 s total timeout,
+- Only http/https, only ports 80/443, max 5 redirects, 280 s total timeout,
   max 100 MB download (same limit as uploads).
 - SSRF guard: the hostname is resolved and EVERY resolved address must be a
   public IP — private / loopback / link-local / reserved ranges are blocked.
@@ -35,7 +35,9 @@ import urllib.parse
 from pathlib import Path
 
 MAX_BYTES = 100 * 1024 * 1024
-DOWNLOAD_TIMEOUT = 60
+# 280 s: a large book on a slow host needs more than a minute, and the
+# edge proxy drops the request at ~300 s — fail cleanly just before it.
+DOWNLOAD_TIMEOUT = 280
 MAX_REDIRECTS = 5
 MAX_URL_LENGTH = 2048
 
