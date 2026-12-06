@@ -549,7 +549,10 @@ def build_exam_bundle(job_dir: Path, result: dict, grade: str,
     chapter_files = []
     for chapter in bundle["chapters"]:
         path = chapters_dir / chapter["filename"]
-        path.write_text(chapter.pop("text"), encoding="utf-8")
+        # NOTE: the text stays in the manifest (do NOT pop it) — the Apps
+        # Script exam maker pulls the chapter texts from the full manifest
+        # (exam-manifest-full) instead of downloading the ZIP.
+        path.write_text(chapter.get("text", ""), encoding="utf-8")
         chapter_files.append(chapter["filename"])
 
     manifest = {k: v for k, v in bundle.items()}

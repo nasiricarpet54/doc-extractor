@@ -613,6 +613,19 @@ async def job_exam_manifest(job_id: str):
     return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
+@app.get("/api/jobs/{job_id}/exam-manifest-full")
+async def job_exam_manifest_full(job_id: str):
+    """The full per-chapter exam manifest (images-manifest.json): chapters
+    with their text, and every image with its chapter, page and caption.
+    Only when the job was started with save_to_exam and the book could be
+    split into chapters. Used by the Apps Script exam maker to pull the
+    book's text and real images into Google Drive without the ZIP."""
+    p = _job_dir(job_id) / "exam" / "images-manifest.json"
+    if not p.exists():
+        raise HTTPException(404, "فهرست کامل تصاویر برای این کار ساخته نشده است.")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
+
+
 @app.get("/api/jobs/{job_id}/full.txt")
 async def job_full_text(job_id: str):
     job = _get_job(job_id)
