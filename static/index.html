@@ -73,6 +73,10 @@
       </div>
     </div>
     <div style="margin-top:14px">
+      <label style="cursor:pointer"><input type="checkbox" id="telegramBox" checked> ارسال فایل‌ها به تلگرام پس از استخراج</label>
+      <div class="muted" id="telegramNote" style="margin-top:4px">پس از تمام شدن استخراج، فایل‌ها (کتاب وب، ورد، متن کامل، ZIP و بستهٔ آزمون) به چت تلگرام فرستاده می‌شوند.</div>
+    </div>
+    <div style="margin-top:14px">
       <label style="cursor:pointer"><input type="checkbox" id="interactiveBox" checked> کتاب تعاملی: توضیح مفاهیم با هوش مصنوعی (فهرست فصل‌ها، توضیح هر مفهوم با مثال، جابه‌جایی بین درس‌ها)</label>
       <div id="aiFields" style="margin-top:10px">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -236,6 +240,17 @@ async function loadProviders() {
 }
 loadProviders();
 
+async function loadTelegramStatus() {
+  try {
+    const res = await fetch('/api/telegram-status');
+    const j = await res.json();
+    document.getElementById('telegramNote').textContent = j.configured
+      ? 'تلگرام متصل است — پس از تمام شدن استخراج، فایل‌ها (کتاب وب، ورد، متن کامل، ZIP و بستهٔ آزمون) به چت تلگرام فرستاده می‌شوند.'
+      : 'برای ارسال به تلگرام، چت را وصل کنید.';
+  } catch (e) { /* status line keeps its default text */ }
+}
+loadTelegramStatus();
+
 const AI_NOTE_DEFAULT = 'توضیح مفاهیم با هوش مصنوعی ساخته می‌شود؛ متن اصلی کتاب همیشه دست‌نخورده می‌ماند. بدون کلید، کتاب به شکل سادهٔ همیشگی ساخته می‌شود.';
 function aiChoice() {
   const on = interactiveBox.checked;
@@ -318,7 +333,8 @@ async function extractFromUrl() {
   try {
     res = await fetch('/api/extract-url', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, ...choice, ...ai }) });
+      body: JSON.stringify({ url, ...choice, ...ai,
+        send_to_telegram: document.getElementById('telegramBox').checked }) });
   } catch (e) { errorEl.textContent = 'خطا در اتصال به سرور.'; progressWrap.style.display = 'none'; return; }
   if (!res.ok) {
     const j = await res.json().catch(() => ({}));
@@ -340,6 +356,7 @@ async function upload(file) {
   statusEl.textContent = 'در حال آپلود ' + file.name + ' …';
   const fd = new FormData(); fd.append('file', file);
   fd.append('save_to_exam', choice.save_to_exam ? 'true' : 'false');
+  fd.append('send_to_telegram', document.getElementById('telegramBox').checked ? 'true' : 'false');
   fd.append('grade', choice.grade); fd.append('subject', choice.subject);
   fd.append('interactive', ai.interactive ? 'true' : 'false');
   fd.append('ai_provider', ai.ai_provider);

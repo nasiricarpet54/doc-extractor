@@ -53,6 +53,8 @@ from app.fetch_url import (UrlFetchError, _resolve_public_ips,
                              _validate_url, fetch_url_to_file)
 from app.render_book import write_book_html
 from app.render_docx import write_document_docx
+from app.telegram_delivery import (deliver_job_outputs,
+                                   telegram_configured)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 JOBS_DIR = Path(os.environ.get("DOC_EXTRACTOR_JOBS_DIR", BASE_DIR / "jobs"))
@@ -372,6 +374,17 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                  ai=ai_summary, translation=translation_summary)
         except Exception as exc:  # noqa: BLE001
             _set(job_id, status="error", error=str(exc))
+    # --- Telegram delivery (web/API extractions) ---
+    # Best effort and send-only: the finished files go to the user's
+    # Telegram chat. It runs AFTER the semaphore is released, so a slow
+    # upload never blocks the next extraction, and it can never fail
+    # the job (status stays "done" whatever happens here).
+    try:
+        job = _get_job(job_id) or {}
+        if job.get("status") == "done" and job.get("send_to_telegram", True):
+            deliver_job_outputs(_job_dir(job_id), job_id, filename, job)
+    except Exception:  # noqa: BLE001
+        logger.exception("telegram delivery failed for job %s", job_id)
 
 
 def _start_job(filename: str, input_path: Path,
@@ -381,7 +394,8 @@ def _start_job(filename: str, input_path: Path,
                interactive: bool = True, ai_provider: str = "",
                translate: bool = False, translate_lang: str = "fa",
                custom_provider: dict | None = None,
-               preset_api_key: str | None = None) -> str:
+               preset_api_key: str | None = None,
+               send_to_telegram: bool = True) -> str:
     """Create a job for an already-saved input file and start extraction.
 
     The job id is the input file's parent directory name, so the caller
@@ -400,7 +414,8 @@ def _start_job(filename: str, input_path: Path,
                         "interactive": interactive,
                         "ai_provider": ai_provider,
                         "translate": translate,
-                        "translate_lang": translate_lang}
+                        "translate_lang": translate_lang,
+                        "send_to_telegram": send_to_telegram}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_extraction, job_id, filename, input_path,
                               custom_provider, preset_api_key)
@@ -420,6 +435,7 @@ class UrlRequest(BaseModel):
     ai_custom_model: str = ""
     translate: bool = False
     translate_lang: str = "fa"
+    send_to_telegram: bool = True
 
 
 def _require_exam_fields(save_to_exam: bool, grade: str, subject: str):
@@ -443,7 +459,8 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                            ai_custom_api_key: str = Form(""),
                            ai_custom_model: str = Form(""),
                            translate: bool = Form(False),
-                           translate_lang: str = Form("fa")):
+                           translate_lang: str = Form("fa"),
+                           send_to_telegram: bool = Form(True)):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in SUPPORTED:
         raise HTTPException(400, f"Unsupported file type: {ext or '(none)'} — "
@@ -476,7 +493,8 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                interactive=interactive, ai_provider=ai_provider.strip(),
                translate=translate, translate_lang=translate_lang,
                custom_provider=custom_provider,
-               preset_api_key=preset_api_key)
+               preset_api_key=preset_api_key,
+               send_to_telegram=send_to_telegram)
     return {"job_id": job_id}
 
 
@@ -518,7 +536,8 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                     interactive: bool, ai_provider: str,
                     translate: bool, translate_lang: str,
                     custom_provider: dict | None,
-                    preset_api_key: str | None) -> str:
+                    preset_api_key: str | None,
+                    send_to_telegram: bool = True) -> str:
     """Create a link job (status "downloading") and start its download.
 
     Mirrors _start_job's registry entry; the filename is a placeholder
@@ -537,7 +556,8 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                         "interactive": interactive,
                         "ai_provider": ai_provider,
                         "translate": translate,
-                        "translate_lang": translate_lang}
+                        "translate_lang": translate_lang,
+                        "send_to_telegram": send_to_telegram}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_url_extraction, job_id, url,
                               custom_provider, preset_api_key)
@@ -584,7 +604,8 @@ async def extract_url_endpoint(payload: UrlRequest,
                              translate=payload.translate,
                              translate_lang=payload.translate_lang,
                              custom_provider=custom_provider,
-                             preset_api_key=preset_api_key)
+                             preset_api_key=preset_api_key,
+                             send_to_telegram=payload.send_to_telegram)
     return {"job_id": job_id}
 
 
@@ -599,6 +620,16 @@ async def ai_providers():
             "all_providers": list_all_providers(),
             "default": default.id if default else None,
             "configured": [p.id for p in configured_providers()]}
+
+
+@app.get("/api/telegram-status")
+async def telegram_status():
+    """Whether web extractions can be delivered to Telegram: true
+    only when the bot token + chat id are set on this server
+    (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID). The token here is
+    send-only — this service never polls Telegram, so it cannot
+    create a second (phantom) bot instance."""
+    return {"configured": telegram_configured()}
 
 
 class AiKeyRequest(BaseModel):
