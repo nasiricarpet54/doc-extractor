@@ -1,0 +1,769 @@
+"""Exam-question production for the Ziba-Amooz Mini App (Phase 2).
+
+Two input paths, one output shape (the Mini App ``questions`` rows):
+
+* ``extract`` — already-designed questions supplied as PDF / Word / text /
+  image: parse the numbered questions + 4 options deterministically, take
+  the correct answer ONLY from an answer key (embedded «پاسخنامه» section
+  or a separately supplied key file/text), and generate the explanatory
+  answer with AI when the source has none. A row without a correct answer
+  or without an explanation is REJECTED, never inserted.
+* ``generate`` — from the book's own extracted text: chunk the text
+  (~2800 chars, 300 overlap, per chapter) and ask Gemini for 8 MCQs per
+  batch, following the Apps Script QuestionGenerator v5 rules: only from
+  the given text, return [] for an unrelated chunk, text-only questions
+  (no AI images), every question with correct option + explanation,
+  difficulty mix 40% easy / 40% medium / 20% hard (TVTO spec).
+
+Grounding rules (user standing rules, non-negotiable):
+* questions come ONLY from the source text — never invented facts;
+* math questions only from the book itself, with correct answers;
+* image questions use ONLY the book's own extracted images, never
+  AI-generated ones; every image question is born PENDING_REVIEW.
+* everything produced here lands PENDING_REVIEW in the Mini App; this
+  module never activates anything.
+
+Output shape (``exam-questions.json``)::
+
+    {"mode": "generate"|"extract", "grade": ..., "subject": ...,
+     "chapter": ..., "source": {"filename": ..., "job_id": ...,
+     "source_job_id": ...|null, "pages": N},
+     "questions": [{grade, subject, chapter, difficulty,
+       question_text, option_a, option_b, option_c, option_d,
+       correct_option, explanation, image_url, source_page}],
+     "rejected": [{"number": ..., "error": ...}],
+     "counts": {"parsed": N, "accepted": M, "rejected": K}}
+
+``image_url`` carries the Doc Extractor image path (``images/<name>``)
+when a question is tied to a real book image; the Mini App copies that
+image into its own R2 and rewrites the field. Generated questions always
+have ``image_url`` null.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from pathlib import Path
+
+from .ai_generate import parse_json_response
+from .ai_provider import AIProviderError, Provider, complete
+from .concepts import split_chapters
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ExamQuestionsError",
+    "build_exam_questions",
+    "parse_exam_text",
+    "parse_key_text",
+    "validate_miniapp_question",
+    "wrap_image_to_pdf",
+]
+
+MCQ_PER_BATCH = 8
+MAX_BATCHES = 5            # at most 5 Gemini batches per job (<=40 questions)
+MAX_QUESTIONS = 40
+CHUNK_SIZE = 2800
+CHUNK_OVERLAP = 300
+
+_DIFFICULTIES = ("easy", "medium", "hard")
+_DIFF_FROM_MODEL = {"EASY": "easy", "MEDIUM": "medium", "HARD": "hard"}
+
+# Persian / Arabic / Latin digits -> Latin.
+_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_BIDI = "".join(chr(c) for c in list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)) + [0x200E, 0x200F, 0xFEFF])
+_OPTION_LETTERS = {"الف": "A", "ب": "B", "ج": "C", "د": "D",
+                   "1": "A", "2": "B", "3": "C", "4": "D",
+                   "A": "A", "B": "B", "C": "C", "D": "D"}
+_IMAGE_WORDS = ("شکل", "تصویر", "نقشه", "جدول", "عکس", "نمودار")
+
+
+class ExamQuestionsError(Exception):
+    """The question step cannot run (user-facing message)."""
+
+
+# --------------------------------------------------------------------------
+# text helpers
+# --------------------------------------------------------------------------
+
+def _clean(text: str) -> str:
+    """Collapse bidi controls + whitespace (keeps the wording).
+
+    Bidi marks in PDF text are often the only boundary between a number
+    and the following word (``-1\\u202cمنظور``), so they become a space
+    instead of vanishing — otherwise ``-1منظور`` would never match the
+    question-number pattern.
+    """
+    if not text:
+        return ""
+    out = text
+    for ch in _BIDI:
+        out = out.replace(ch, " ")
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _digits(text: str) -> str:
+    return (text or "").translate(_DIGIT_MAP)
+
+
+def _norm_option_letter(raw: str) -> str | None:
+    return _OPTION_LETTERS.get(_clean(raw).replace(" ", ""))
+
+
+def validate_miniapp_question(q: dict) -> str | None:
+    """Mirror of the Mini App's validateQuestionRow + explanation rule.
+
+    Returns an error string, or None when the row is insertable. Every
+    question must have a correct answer AND an explanation; a row missing
+    either is rejected, never inserted.
+    """
+    if not q or not isinstance(q, dict):
+        return "row is not an object"
+    for f in ("grade", "subject", "chapter", "question_text",
+              "option_a", "option_b", "option_c", "option_d"):
+        if not q.get(f) or not isinstance(q[f], str) or not q[f].strip():
+            return f"{f} is required"
+    if q.get("difficulty") not in _DIFFICULTIES:
+        return "difficulty must be easy, medium or hard"
+    if q.get("correct_option") not in ("A", "B", "C", "D"):
+        return "correct_option must be A, B, C or D"
+    if not q.get("explanation") or not str(q["explanation"]).strip():
+        return "explanation is required"
+    opts = [q["option_a"].strip(), q["option_b"].strip(),
+            q["option_c"].strip(), q["option_d"].strip()]
+    if len(set(opts)) != 4:
+        return "options must be 4 distinct non-empty strings"
+    if q.get("source_page") is not None and not isinstance(q["source_page"], int):
+        return "source_page must be an integer"
+    return None
+
+
+# --------------------------------------------------------------------------
+# answer-key parsing
+# --------------------------------------------------------------------------
+
+_KEY_HEAD_RE = re.compile(
+    r"^\s*(پاسخنامه|پاسخ‌نامه|کلید\s*(سؤالات|سوالات|پاسخ‌ها)?|جواب[‌\s]*های\s*درست)\s*[:：\-]?\s*(.*)$")
+_KEY_PAIR_RE = re.compile(
+    r"([0-9۰-۹٠-٩]+)\s*[-–—:.)\s]+\s*(الف|ب|ج|د|[A-Da-d]|[1-4۱-۴])")
+
+
+def parse_key_text(text: str) -> dict[int, str]:
+    """Parse an answer key from free text or a JSON map.
+
+    Accepted: JSON like ``{"1": "ب"}`` / ``{"1": "B"}``; or pairs like
+    ``1-ب`` ``۲: الف`` ``3. C`` one per line or space separated.
+    Returns {question_number: "A"|"B"|"C"|"D"}.
+    """
+    if not text or not str(text).strip():
+        return {}
+    raw = str(text).strip()
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            out = {}
+            for k, v in (data or {}).items():
+                try:
+                    num = int(_digits(str(k)))
+                except ValueError:
+                    continue
+                letter = _norm_option_letter(str(v))
+                if letter:
+                    out[num] = letter
+            return out
+        except (json.JSONDecodeError, ValueError, AttributeError):
+            pass
+    out = {}
+    for m in _KEY_PAIR_RE.finditer(raw):
+        try:
+            num = int(_digits(m.group(1)))
+        except ValueError:
+            continue
+        letter = _norm_option_letter(m.group(2))
+        if letter:
+            out[num] = letter
+    return out
+
+
+# --------------------------------------------------------------------------
+# deterministic exam parsing (mode=extract)
+# --------------------------------------------------------------------------
+
+_Q_START_RE = re.compile(
+    r"^\s*(?:([A-Za-z]{1,6})\s+[-–—]\s*)?[-–—]?\s*([0-9۰-۹٠-٩]+)\s*[\.\)\-ـ]?\s+(.+)$")
+# A question number on its own line ("451" then "-" then "PH" then the
+# stem) — the real exam PDF lays some questions out this way.
+_BARE_NUM_RE = re.compile(r"^\s*[-–—]?\s*([0-9۰-۹٠-٩]+)\s*[-–—]?\s*$")
+_PUNCT_ONLY_RE = re.compile(r"^[\s\-–—ـ\.\)\(:؛,]+$")
+_OPT_RE = re.compile(
+    r"^\s*(الف|ب|ج|د|[1-4۱-۴]|[A-Da-d])(?=[\s\-–—\.\)\u0640:]|$)\s*(.+)$")
+_OPT_INLINE_RE = re.compile(
+    r"(الف|ب|ج|د)\s*[\.\)\-:ـ]\s*")
+def _option_text(rest: str) -> str:
+    """The dash after the option letter is a visual separator and the
+    content can sit on either side of it: ``الف RF -`` means "RF",
+    ``الف PH - قلیایی قوی`` means "PH قلیایی قوی", ``الف 3 - الیه``
+    means "3 الیه". Join both sides of the first dash."""
+    parts = re.split(r"[\-–—ـ]", rest, maxsplit=1)
+    if len(parts) == 2:
+        return _clean(parts[0] + " " + parts[1])
+    return _clean(rest)
+
+
+_EXPL_RE = re.compile(r"^(توضیح|پاسخ\s*تشریحی|علت|دلیل)\s*[:：]?\s*(.+)$")
+
+
+def _page_lines(result: dict) -> list[tuple[int, str]]:
+    """Flatten extracted pages into (page_no, line) pairs, in order."""
+    lines: list[tuple[int, str]] = []
+    for page in result.get("pages", []):
+        page_no = page.get("page")
+        for block in page.get("blocks", []):
+            if block.get("type") not in ("text", "heading", "table"):
+                continue
+            if block.get("type") == "table":
+                for row in block.get("rows") or []:
+                    lines.append((page_no, " | ".join(row)))
+                continue
+            for ln in (block.get("text") or "").split("\n"):
+                if ln.strip():
+                    lines.append((page_no, ln))
+    return lines
+
+
+def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[list[dict], list[dict]]:
+    """Parse already-designed questions out of extracted pages.
+
+    Expected layout (the real Ziba-Amooz exam files)::
+
+        -1 <stem...>
+        الف - <option>   ب - <option>   ج - <option>   د - <option>
+
+    Options may also sit on separate lines, and a «پاسخنامه» section at
+    the end is read as the key. Returns (parsed_rows, rejected) where a
+    parsed row still needs a correct answer + explanation before it can
+    be inserted; rows with fewer than 4 options are rejected here.
+    """
+    key = dict(key or {})
+    lines = _page_lines(result)
+    images_by_page: dict[int, list[str]] = {}
+    for img in result.get("images", []) or []:
+        images_by_page.setdefault(img.get("page"), []).append(img.get("filename") or img.get("id", ""))
+    rows: list[dict] = []
+    rejected: list[dict] = []
+    cur: dict | None = None
+    last_num = 0
+
+    def flush():
+        nonlocal cur
+        if cur is None:
+            return
+        opts = cur["options"]
+        cur["question_text"] = cur["question_text"].strip()
+        if not cur["question_text"]:
+            rejected.append({"number": cur["number"], "error": "empty stem"})
+        elif len(opts) < 4:
+            rejected.append({"number": cur["number"],
+                             "error": f"only {len(opts)} option(s) found"})
+        else:
+            cur["option_a"], cur["option_b"], cur["option_c"], cur["option_d"] = (
+                opts[0], opts[1], opts[2], opts[3])
+            rows.append(cur)
+        cur = None
+
+    in_key_section = False
+    for li, (page_no, raw_line) in enumerate(lines):
+        line = _clean(raw_line)
+        if not line:
+            continue
+        key_head = _KEY_HEAD_RE.match(line)
+        if key_head:
+            # A key section is a heading line on its own ("پاسخنامه",
+            # "کلید سوالات"), NOT any line that merely contains the word
+            # "کلید" (e.g. "کلید دستگاه را خاموش کن" is an option).
+            in_key_section = True
+            key.update(parse_key_text(key_head.group(2) or ""))
+            continue
+        if in_key_section:
+            m = _Q_START_RE.match(line)
+            if m and len(_clean(m.group(2))) > 8 and not _KEY_PAIR_RE.match(line):
+                in_key_section = False
+            else:
+                key.update(parse_key_text(line))
+                continue
+        m = _OPT_RE.match(line)
+        if m and cur is not None:
+            letter = _norm_option_letter(m.group(1))
+            text = _option_text(m.group(2))
+            if letter and text:
+                # Options must arrive in الف/ب/ج/د order; a repeat starts
+                # a new option only if we already have all four.
+                cur["options"].append(text)
+                if len(cur["options"]) > 4:
+                    cur["options"] = cur["options"][:4]
+            continue
+        # All four options on one line (some PDFs lay them out in a row):
+        # split the line at each option marker.
+        if cur is not None and len(_OPT_INLINE_RE.findall(line)) >= 2:
+            parts = _OPT_INLINE_RE.split(line)
+            # split() yields [before, letter, text, letter, text, ...]
+            for i in range(1, len(parts) - 1, 2):
+                text = _clean(parts[i + 1])
+                if text:
+                    cur["options"].append(text)
+            if len(cur["options"]) > 4:
+                cur["options"] = cur["options"][:4]
+            continue
+        m = _Q_START_RE.match(line)
+        if m:
+            try:
+                num = int(_digits(m.group(2)))
+            except ValueError:
+                continue
+            stem = _clean(m.group(3))
+            # "PH -451 به چند واحد..." — a Latin token before the number
+            # is part of the stem, not the number.
+            if m.group(1):
+                stem = (m.group(1) + " " + stem).strip()
+            if len(stem) < 3:
+                continue
+            flush()
+            last_num = num
+            cur = {"number": num, "question_text": stem,
+                   "options": [], "source_page": page_no,
+                   "explanation": None, "image_name": None}
+            continue
+        m = _BARE_NUM_RE.match(line)
+        if m:
+            # Bare number: a question number on its own line. The real
+            # layout is "451" then a lone "-" line then the stem — the
+            # dash line is the signal that separates it from a page
+            # number or a stray number inside a stem. Question numbers
+            # also rise monotonically, so a number that does not exceed
+            # the last question number is never a new question.
+            try:
+                num = int(_digits(m.group(1)))
+            except ValueError:
+                continue
+            nxt = _clean(lines[li + 1][1]) if li + 1 < len(lines) else ""
+            if num > last_num and _PUNCT_ONLY_RE.match(nxt):
+                flush()
+                last_num = num
+                cur = {"number": num, "question_text": "",
+                       "options": [], "source_page": page_no,
+                       "explanation": None, "image_name": None}
+            continue
+        if _PUNCT_ONLY_RE.match(line):
+            continue
+        if cur is not None:
+            expl = _EXPL_RE.match(line)
+            if expl:
+                cur["explanation"] = (cur.get("explanation") or "") + " " + _clean(expl.group(2))
+                cur["explanation"] = cur["explanation"].strip()
+                continue
+            # Continuation of the stem (or of the last option) when the
+            # line is plain text: append to the stem if no option yet,
+            # else to the last option.
+            if not cur["options"]:
+                cur["question_text"] += " " + line
+            else:
+                cur["options"][-1] += " " + line
+    flush()
+
+    for row in rows:
+        row["correct_option"] = key.get(row["number"])
+        # Image question: the stem refers to a figure and the page holds
+        # exactly one real book image -> attach it (review still decides).
+        if any(w in row["question_text"] for w in _IMAGE_WORDS):
+            names = [n for n in images_by_page.get(row["source_page"], []) if n]
+            if len(names) == 1:
+                row["image_name"] = names[0]
+    return rows, rejected
+
+
+# --------------------------------------------------------------------------
+# image input (a photo of questions -> OCR through the PDF path)
+# --------------------------------------------------------------------------
+
+def wrap_image_to_pdf(data: bytes, out_path: Path) -> None:
+    """Wrap a single image into a one-page PDF so the normal PDF/OCR
+    extraction can read it (Tesseract fas+eng+ara for scanned pages)."""
+    import fitz  # PyMuPDF, already a Doc Extractor dependency
+
+    doc = fitz.open()
+    try:
+        pix_page = fitz.open(stream=data, filetype="png")
+        rect = pix_page[0].rect
+        page = doc.new_page(width=rect.width, height=rect.height)
+        page.insert_image(rect, stream=data)
+        doc.save(str(out_path))
+    finally:
+        doc.close()
+
+
+# --------------------------------------------------------------------------
+# AI: classification, generation, explanations
+# --------------------------------------------------------------------------
+
+_GENERATE_SYSTEM = (
+    "شما طراح حرفه‌ای سؤال چهارگزینه‌ای آموزشی به زبان فارسی هستید و فقط "
+    "یک آرایه JSON معتبر برمی‌گردانید."
+)
+
+_CLASSIFY_SYSTEM = (
+    "شما دسته‌بندی‌کنندهٔ محتوای آموزشی هستید و فقط یک شیء JSON معتبر "
+    "برمی‌گردانید."
+)
+
+_EXPLAIN_SYSTEM = (
+    "شما معلم هستید و فقط یک آرایه JSON معتبر برمی‌گردانید."
+)
+
+
+def _generate_prompt(grade: str, subject: str, chapter: str, chunk: str,
+                     angle: str) -> str:
+    return (
+        f"شما طراح حرفه‌ای سؤال چهارگزینه‌ای آموزشی به زبان فارسی برای "
+        f"دانش‌آموزان پایه «{grade}» هستید.\n"
+        f"📚 کتاب: «{subject}» | 📖 بخش/درس: «{chapter}»\n\n"
+        "⚠️ قوانین بسیار مهم (نقض = رد کامل پاسخ):\n"
+        "1. فقط و فقط از محتوای متن زیر سؤال بساز. هیچ سؤالی از دانش عمومی، "
+        "دروس دیگر یا کتاب‌های دیگر نساز.\n"
+        "2. تمام سؤال‌ها باید به درس و مبحث بالا مربوط باشند.\n"
+        "3. اگر متن زیر واقعاً به درس بالا مربوط نیست، به جای سؤال، آرایه "
+        "خالی [] برگردان.\n"
+        "4. سؤال‌ها کاملاً خودکفا و متنی باشند؛ به هیچ شکل، نمودار، جدول یا "
+        "تصویری ارجاع نده.\n"
+        "5. در سؤال‌های ریاضی فقط از عددها و گام‌های خود متن استفاده کن و "
+        "جواب درست را با همان متن بسنج؛ دقت ریاضی خیلی مهم است.\n\n"
+        "📐 دقیقاً 8 سؤال چهارگزینه‌ای جدید و غیرتکرار با این ترکیب دشواری "
+        "بساز: 3 آسان، 3 متوسط، 2 سخت.\n"
+        f"زاویه تمرکز: {angle}\n\n"
+        "فرمت خروجی: فقط یک آرایه JSON معتبر با این کلیدها:\n"
+        '  q_type (همیشه "MCQ"),\n'
+        '  difficulty ("EASY"|"MEDIUM"|"HARD"),\n'
+        "  question_text (فارسی، با ۴ گزینه مجزا),\n"
+        "  options (آرایه ۴ رشته‌ای غیرتکراری),\n"
+        '  correct_option ("1"|"2"|"3"|"4"),\n'
+        "  explanation (فارسی، ۱ تا ۲ جمله: چرا گزینهٔ درست، درست است),\n"
+        '  needs_image (همیشه false),\n'
+        '  image_prompt (همیشه رشتهٔ خالی)\n\n'
+        "متن مرجع (فقط از این متن سؤال بساز):\n" + chunk
+    )
+
+
+_ANGLES = [
+    "مفاهیم اصلی، تعاریف و ویژگی‌های مهم در متن",
+    "علت و معلول، مقایسه و بررسی در زندگی روزمره",
+    "فعالیت‌ها، نکته‌ها و پرسش‌های تحلیلی",
+    "نقاط جزئی، مثال‌های کاربردی و تشخیص درست یا نادرست",
+    "کاربرد عملی مفاهیم در مسائل و موقعیت‌های واقعی",
+    "ترکیب مفاهیم چند بخش درس با یکدیگر",
+    "سوالات چالشی و تفکری برای دانش‌آموزان قوی",
+    "مرور و تثبیت با سوالات ساده و متوسط",
+]
+
+
+def _chunk_with_pages(pages: list[dict], size: int = CHUNK_SIZE,
+                      overlap: int = CHUNK_OVERLAP) -> list[dict]:
+    """Split page texts into ~size-char chunks with overlap.
+
+    Each chunk carries the page it starts on (source_page) so review can
+    trace every generated question back to the book.
+    """
+    segments: list[tuple[int, str]] = []
+    for page in pages:
+        text = "\n".join(
+            (b.get("text") or "") for b in page.get("blocks", [])
+            if b.get("type") in ("text", "heading") and (b.get("text") or "").strip())
+        if text.strip():
+            segments.append((page.get("page"), text))
+    if not segments:
+        return []
+    full = "\n".join(t for _, t in segments)
+    # page number for every character offset in `full`
+    offsets: list[tuple[int, int]] = []
+    pos = 0
+    for page_no, text in segments:
+        offsets.append((pos, page_no))
+        pos += len(text) + 1
+    chunks: list[dict] = []
+    start = 0
+    while start < len(full):
+        end = min(start + size, len(full))
+        page_no = offsets[0][1]
+        for off, pg in offsets:
+            if off <= start:
+                page_no = pg
+            else:
+                break
+        chunks.append({"text": full[start:end], "start_page": page_no})
+        if end >= len(full):
+            break
+        start = max(end - overlap, start + 1)
+    return chunks
+
+
+def _validate_generated(item: dict, grade: str, subject: str,
+                        chapter: str, source_page: int | None) -> dict | None:
+    """Validate one model row into the Mini App shape, or None."""
+    if not isinstance(item, dict):
+        return None
+    q_text = re.sub(r"\s+", " ", str(item.get("question_text") or item.get("question") or "")).strip()
+    expl = str(item.get("explanation") or "").strip()
+    raw_opts = item.get("options")
+    if isinstance(raw_opts, dict):
+        raw_opts = [raw_opts.get(k) for k in ("a", "b", "c", "d")]
+    if not isinstance(raw_opts, list) or len(raw_opts) != 4:
+        return None
+    opts = [re.sub(r"\s+", " ", str(o or "")).strip() for o in raw_opts]
+    if len(set(opts)) != 4 or any(not o for o in opts):
+        return None
+    corr = _norm_option_letter(str(item.get("correct_option") or item.get("answer") or ""))
+    if not corr:
+        return None
+    diff = _DIFF_FROM_MODEL.get(str(item.get("difficulty") or "MEDIUM").strip().upper(), "medium")
+    if not q_text or not expl:
+        return None
+    return {
+        "grade": grade, "subject": subject, "chapter": chapter,
+        "difficulty": diff, "question_text": q_text,
+        "option_a": opts[0], "option_b": opts[1],
+        "option_c": opts[2], "option_d": opts[3],
+        "correct_option": corr, "explanation": expl,
+        "image_url": None, "source_page": source_page,
+    }
+
+
+def _classify(provider: Provider, text: str, grade: str, subject: str,
+              chapter: str) -> tuple[str, str, str]:
+    """Fill missing grade/subject/chapter from the text with one AI call.
+    Falls back to the given values (or a plain default) when AI is off.
+    """
+    if grade and subject and chapter:
+        return grade, subject, chapter
+    if provider is None:
+        return grade or "", subject or "", chapter or ""
+    sample = text[:1500]
+    prompt = (
+        "متن زیر از یک کتاب آموزشی است. پایهٔ تحصیلی، نام درس و نام فصل/بخش "
+        "آن را حدس بزن و فقط همین شیء JSON را برگردان:\n"
+        '{"grade": "...", "subject": "...", "chapter": "..."}\n'
+        "اگر چیزی را نمی‌دانی، رشتهٔ خالی بگذار. متن:\n" + sample
+    )
+    try:
+        data = parse_json_response(complete(provider, _CLASSIFY_SYSTEM, prompt))
+        if isinstance(data, dict):
+            grade = grade or str(data.get("grade") or "").strip()
+            subject = subject or str(data.get("subject") or "").strip()
+            chapter = chapter or str(data.get("chapter") or "").strip()
+    except AIProviderError as exc:
+        logger.warning("classify failed: %s", exc)
+    return grade, subject, chapter
+
+
+def _explain_batch(provider: Provider, rows: list[dict]) -> dict[int, str]:
+    """One AI call for up to 8 explanations, grounded in the questions.
+
+    Returns {question_number: explanation}. Empty when AI is unavailable
+    or the reply is unusable — those rows are rejected, never guessed.
+    """
+    if provider is None or not rows:
+        return {}
+    items = [{
+        "number": r["number"],
+        "question": r["question_text"],
+        "options": {"A": r["option_a"], "B": r["option_b"],
+                    "C": r["option_c"], "D": r["option_d"]},
+        "correct": r["correct_option"],
+    } for r in rows]
+    prompt = (
+        "برای هر سؤال زیر، در ۱ تا ۲ جملهٔ فارسی توضیح بده چرا گزینهٔ درست، "
+        "درست است. فقط از خود سؤال و گزینه‌ها استفاده کن؛ چیزی از بیرون "
+        "اضافه نکن. فقط همین آرایه JSON را برگردان:\n"
+        '[{"number": 1, "explanation": "..."}]\n\n'
+        + json.dumps(items, ensure_ascii=False)
+    )
+    try:
+        data = parse_json_response(complete(provider, _EXPLAIN_SYSTEM, prompt))
+    except AIProviderError as exc:
+        logger.warning("explain batch failed: %s", exc)
+        return {}
+    out: dict[int, str] = {}
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            try:
+                num = int(item.get("number"))
+            except (TypeError, ValueError):
+                continue
+            expl = str(item.get("explanation") or "").strip()
+            if expl:
+                out[num] = expl
+    return out
+
+
+def _generate_from_chunks(provider: Provider, chunks: list[dict],
+                          grade: str, subject: str, chapter: str,
+                          count: int) -> tuple[list[dict], list[dict]]:
+    """Round-robin Gemini batches over text chunks (v5 shape)."""
+    questions: list[dict] = []
+    rejected: list[dict] = []
+    seen: set[str] = set()
+    if provider is None:
+        return questions, [{"error": "no AI provider configured"}]
+    batches = 0
+    idx = 0
+    while len(questions) < count and batches < MAX_BATCHES and chunks:
+        chunk = chunks[idx % len(chunks)]
+        angle = _ANGLES[batches % len(_ANGLES)]
+        prompt = _generate_prompt(grade, subject, chapter, chunk["text"], angle)
+        try:
+            data = parse_json_response(complete(provider, _GENERATE_SYSTEM, prompt))
+        except AIProviderError as exc:
+            logger.warning("generate batch %d failed: %s", batches, exc)
+            rejected.append({"error": f"AI batch failed: {exc}"})
+            batches += 1
+            idx += 1
+            continue
+        batches += 1
+        idx += 1
+        if not isinstance(data, list):
+            continue
+        for item in data:
+            if len(questions) >= count:
+                break
+            row = _validate_generated(item, grade, subject, chapter, chunk["start_page"])
+            if row is None:
+                rejected.append({"error": "invalid model row (missing text/options/correct/explanation)"})
+                continue
+            norm = re.sub(r"\s+", " ", row["question_text"]).strip()
+            if norm in seen:
+                continue
+            seen.add(norm)
+            questions.append(row)
+    return questions, rejected
+
+
+# --------------------------------------------------------------------------
+# orchestrator
+# --------------------------------------------------------------------------
+
+def build_exam_questions(result: dict, spec: dict,
+                         provider: Provider | None) -> dict:
+    """Run one question job over an extraction ``result``.
+
+    ``spec``: {mode, grade, subject, chapter, chapter_filter, count,
+    key_text, key (parsed map)}. Returns the exam-questions.json payload.
+    """
+    mode = (spec.get("mode") or "generate").strip().lower()
+    if mode not in ("generate", "extract"):
+        raise ExamQuestionsError("mode must be generate or extract")
+    count = int(spec.get("count") or MCQ_PER_BATCH)
+    count = max(1, min(count, MAX_QUESTIONS))
+    grade = str(spec.get("grade") or "").strip()
+    subject = str(spec.get("subject") or "").strip()
+    chapter = str(spec.get("chapter") or "").strip()
+    chapter_filter = str(spec.get("chapter_filter") or "").strip()
+
+    pages = result.get("pages", []) or []
+    full_text = "\n".join(
+        (b.get("text") or "") for p in pages for b in p.get("blocks", [])
+        if b.get("type") in ("text", "heading"))
+    if not full_text.strip():
+        raise ExamQuestionsError("no text found in the file to work with")
+
+    grade, subject, chapter = _classify(provider, full_text, grade, subject, chapter)
+    if not grade or not subject:
+        raise ExamQuestionsError(
+            "grade and subject are required (pass them or let AI classify from a text with a clear grade/subject)")
+    if not chapter:
+        chapter = "عمومی"
+
+    questions: list[dict] = []
+    rejected: list[dict] = []
+    if mode == "extract":
+        key = dict(spec.get("key") or {})
+        if spec.get("key_text"):
+            key.update(parse_key_text(spec["key_text"]))
+        rows, parse_rejected = parse_exam_text(result, key)
+        rejected.extend(parse_rejected)
+        # Rows still missing a correct answer or an explanation cannot be
+        # inserted — the explanation comes from the source or from AI.
+        need_expl = [r for r in rows if r["correct_option"] and not r.get("explanation")]
+        expl_map = _explain_batch(provider, need_expl) if need_expl else {}
+        for row in rows:
+            if not row["correct_option"]:
+                rejected.append({"number": row["number"],
+                                 "error": "no answer key for this question"})
+                continue
+            expl = (row.get("explanation") or "").strip() or expl_map.get(row["number"], "")
+            if not expl:
+                rejected.append({"number": row["number"],
+                                 "error": "no explanation (source has none and AI could not write one)"})
+                continue
+            q = {
+                "grade": grade, "subject": subject, "chapter": chapter,
+                "difficulty": str(spec.get("difficulty") or "medium").strip().lower()
+                if str(spec.get("difficulty") or "").strip().lower() in _DIFFICULTIES else "medium",
+                "question_text": row["question_text"],
+                "option_a": row["option_a"], "option_b": row["option_b"],
+                "option_c": row["option_c"], "option_d": row["option_d"],
+                "correct_option": row["correct_option"],
+                "explanation": expl,
+                "image_url": ("images/" + row["image_name"]) if row.get("image_name") else None,
+                "source_page": row["source_page"],
+            }
+            err = validate_miniapp_question(q)
+            if err:
+                rejected.append({"number": row["number"], "error": err})
+            else:
+                questions.append(q)
+    else:
+        chapters = split_chapters(result)
+        if chapter_filter:
+            norm = chapter_filter.strip()
+            picked = [c for c in chapters if norm in (c.get("title") or "")]
+            if picked:
+                chapters = picked
+            else:
+                raise ExamQuestionsError(
+                    f"chapter '{chapter_filter}' not found in the book "
+                    f"(chapters: {', '.join(c.get('title') or '' for c in chapters) or 'none'})")
+        if not chapters:
+            chapters = [{"index": 1, "title": chapter,
+                         "start_page": pages[0].get("page", 1),
+                         "end_page": pages[-1].get("page", 1)}]
+        # Round-robin over chapters so every lesson gets questions.
+        all_chunks: list[tuple[str, list[dict]]] = []
+        for ch in chapters:
+            chunks = _chunk_with_pages(
+                [p for p in pages if ch["start_page"] <= p.get("page", 0) <= ch["end_page"]])
+            if chunks:
+                all_chunks.append((ch.get("title") or chapter, chunks))
+        if not all_chunks:
+            raise ExamQuestionsError("no readable chapter text found in the book")
+        per_chapter = max(1, count // len(all_chunks))
+        for title, chunks in all_chunks:
+            if len(questions) >= count:
+                break
+            got, rej = _generate_from_chunks(
+                provider, chunks, grade, subject, title,
+                min(per_chapter, count - len(questions)))
+            questions.extend(got)
+            rejected.extend(rej)
+
+    return {
+        "mode": mode,
+        "grade": grade, "subject": subject, "chapter": chapter,
+        "source": {"filename": result.get("filename") or "",
+                   "pages": len(pages)},
+        "questions": questions[:count],
+        "rejected": rejected,
+        "counts": {"parsed": len(questions) + len(rejected),
+                   "accepted": len(questions[:count]),
+                   "rejected": len(rejected)},
+    }

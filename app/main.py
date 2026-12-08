@@ -48,6 +48,8 @@ from app.ai_provider import (AIProviderError, configured_providers,
                              resolve_provider, save_key)
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
+from app.exam_questions import (ExamQuestionsError, build_exam_questions,
+                                parse_key_text, wrap_image_to_pdf)
 from app.extract import SUPPORTED, extract_file
 from app.fetch_url import (UrlFetchError, _resolve_public_ips,
                              _validate_url, fetch_url_to_file)
@@ -62,6 +64,9 @@ JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_BYTES = 100 * 1024 * 1024
 JOB_TTL_SECONDS = 2 * 60 * 60
+# Standalone image uploads for exam questions (a photo of the exam):
+# wrapped into a one-page PDF so the normal PDF/OCR path can read them.
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 # extractions run one at a time by default: a full book already takes
 # most of a 1 GB container, and two at once would OOM it.
 MAX_WORKERS = max(1, int(os.environ.get("DOC_EXTRACTOR_MAX_WORKERS", "1")))
@@ -370,6 +375,17 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                             "error": "ساخت بستهٔ آزمون ناموفق بود؛ استخراج "
                                      "کامل است و می‌توانید دوباره تلاش کنید."}
                 _set(job_id, exam=exam)
+            # --- exam questions (Mini App Phase 2) ---
+            # The question step runs on the extraction result when the
+            # job was started with an exam_questions spec. Its failure
+            # must not fail the extraction itself: the user still gets
+            # every normal output, plus a clear reason.
+            job = _get_job(job_id) or {}
+            spec = job.get("exam_questions_spec")
+            if spec:
+                _run_exam_questions_step(job_id, result, spec,
+                                         custom_provider, preset_api_key,
+                                         job)
             _set(job_id, status="done", progress=1.0,
                  ai=ai_summary, translation=translation_summary)
         except Exception as exc:  # noqa: BLE001
@@ -387,6 +403,74 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
         logger.exception("telegram delivery failed for job %s", job_id)
 
 
+def _run_exam_questions_step(job_id: str, result: dict, spec: dict,
+                             custom_provider: dict | None,
+                             preset_api_key: str | None,
+                             job: dict | None = None) -> None:
+    """Build exam-questions.json from an extraction ``result``.
+
+    Writes the file into the job dir and records a summary on the job
+    (``exam_questions``). Never raises: a failure becomes an error
+    summary, never a failed extraction.
+    """
+    job = job if job is not None else (_get_job(job_id) or {})
+    try:
+        try:
+            provider = resolve_provider(
+                job.get("ai_provider") or "", custom_provider,
+                api_key=preset_api_key)
+        except AIProviderError:
+            provider = None
+        payload = build_exam_questions(result, spec, provider)
+        payload["source"]["job_id"] = job_id
+        if spec.get("source_job_id"):
+            payload["source"]["source_job_id"] = spec["source_job_id"]
+        (_job_dir(job_id) / "exam-questions.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        _set(job_id, exam_questions={
+            "status": "done", "mode": payload["mode"],
+            "accepted": payload["counts"]["accepted"],
+            "rejected": payload["counts"]["rejected"],
+            "errors": [r.get("error", "") for r in payload["rejected"]][:5]})
+    except ExamQuestionsError as exc:
+        _set(job_id, exam_questions={"status": "error", "error": str(exc)})
+    except Exception:  # noqa: BLE001
+        logger.exception("exam questions failed for job %s", job_id)
+        _set(job_id, exam_questions={
+            "status": "error",
+            "error": "ساخت سؤال ناموفق بود؛ استخراج کامل است و می‌توانید "
+                     "دوباره تلاش کنید."})
+
+
+def _run_exam_questions_only(job_id: str, source_job_id: str, spec: dict,
+                             custom_provider: dict | None = None,
+                             preset_api_key: str | None = None):
+    """Question job over an ALREADY-extracted job (the book path): no
+    re-extraction, just load the source job's extracted.json and run
+    the question step on it. Runs as its own background task."""
+    _set(job_id, status="processing", progress=0.0)
+    src = _job_dir(source_job_id) / "extracted.json"
+    if not src.exists():
+        _set(job_id, status="error",
+             error="کارِ منبع (کتاب) یافت نشد یا هنوز تمام نشده است.")
+        return
+    try:
+        result = json.loads(src.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        _set(job_id, status="error", error=f"خواندن نتیجهٔ کتاب ناموفق بود: {exc}")
+        return
+    _run_exam_questions_step(job_id, result, spec,
+                             custom_provider, preset_api_key)
+    job = _get_job(job_id) or {}
+    summary = job.get("exam_questions") or {}
+    if summary.get("status") == "done":
+        _set(job_id, status="done", progress=1.0)
+    else:
+        _set(job_id, status="error",
+             error=summary.get("error") or "ساخت سؤال ناموفق بود.")
+
+
 def _start_job(filename: str, input_path: Path,
                background_tasks: BackgroundTasks,
                save_to_exam: bool = False, grade: str = "",
@@ -395,7 +479,8 @@ def _start_job(filename: str, input_path: Path,
                translate: bool = False, translate_lang: str = "fa",
                custom_provider: dict | None = None,
                preset_api_key: str | None = None,
-               send_to_telegram: bool = True) -> str:
+               send_to_telegram: bool = True,
+               exam_questions_spec: dict | None = None) -> str:
     """Create a job for an already-saved input file and start extraction.
 
     The job id is the input file's parent directory name, so the caller
@@ -403,6 +488,8 @@ def _start_job(filename: str, input_path: Path,
     ``custom_provider`` (a one-off custom AI key) and ``preset_api_key``
     (a one-off key for a preset provider) are passed through to the
     background task only — never stored in the job dict or job.json.
+    ``exam_questions_spec`` (Mini App Phase 2) makes the job also build
+    exam-questions.json from the extraction result.
     """
     job_id = input_path.parent.name
     with jobs_lock:
@@ -415,7 +502,8 @@ def _start_job(filename: str, input_path: Path,
                         "ai_provider": ai_provider,
                         "translate": translate,
                         "translate_lang": translate_lang,
-                        "send_to_telegram": send_to_telegram}
+                        "send_to_telegram": send_to_telegram,
+                        "exam_questions_spec": exam_questions_spec}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_extraction, job_id, filename, input_path,
                               custom_provider, preset_api_key)
@@ -495,6 +583,129 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                custom_provider=custom_provider,
                preset_api_key=preset_api_key,
                send_to_telegram=send_to_telegram)
+    return {"job_id": job_id}
+
+
+@app.post("/api/exam-questions")
+async def exam_questions_endpoint(background_tasks: BackgroundTasks,
+                                  file: UploadFile = File(None),
+                                  source_job_id: str = Form(""),
+                                  mode: str = Form("generate"),
+                                  grade: str = Form(""),
+                                  subject: str = Form(""),
+                                  chapter: str = Form(""),
+                                  chapter_filter: str = Form(""),
+                                  count: int = Form(8),
+                                  difficulty: str = Form(""),
+                                  key_text: str = Form(""),
+                                  key_file: UploadFile = File(None),
+                                  ai_provider: str = Form(""),
+                                  ai_api_key: str = Form(""),
+                                  ai_custom_base_url: str = Form(""),
+                                  ai_custom_api_key: str = Form(""),
+                                  ai_custom_model: str = Form(""),
+                                  send_to_telegram: bool = Form(False)):
+    """Mini App Phase 2 — make four-choice questions, three paths:
+
+    * ``mode=generate`` + a file (text/PDF/image): generate MCQs from the
+      file's own text (QuestionGenerator v5 rules, TVTO difficulty mix).
+    * ``mode=extract`` + a file (PDF/Word/text/image): parse the
+      already-designed questions out of it; the correct answer comes
+      ONLY from an answer key (``key_text`` or ``key_file``), and the
+      explanation from the source or from AI.
+    * ``source_job_id`` (no file): generate/extract from an already
+      extracted job — the book path: an uploaded book's extracted text
+      is reused, per chapter (``chapter_filter``), with no re-extraction.
+
+    Every question carries grade, subject, chapter, difficulty, the
+    correct answer AND an explanation; rows missing either are rejected
+    (see ``exam-questions.json``), never inserted. Everything is born
+    PENDING_REVIEW in the Mini App — this endpoint never activates.
+    Returns ``{"job_id": ...}``; poll ``/api/jobs/{id}`` (the
+    ``exam_questions`` summary) and fetch
+    ``/api/jobs/{id}/exam-questions`` when done.
+    """
+    mode = (mode or "generate").strip().lower()
+    if mode not in ("generate", "extract"):
+        raise HTTPException(400, "mode must be generate or extract")
+    count = max(1, min(int(count or 8), 40))
+    key_map = parse_key_text(key_text or "")
+    if key_file is not None and key_file.filename:
+        raw_key = (await key_file.read()).decode("utf-8", errors="ignore")
+        key_map.update(parse_key_text(raw_key))
+    spec = {"mode": mode, "grade": grade.strip(),
+            "subject": subject.strip(), "chapter": chapter.strip(),
+            "chapter_filter": chapter_filter.strip(), "count": count,
+            "difficulty": difficulty.strip().lower(),
+            "key_text": key_text or "", "key": key_map,
+            "source_job_id": source_job_id.strip() or None}
+    custom_provider = None
+    preset_api_key = None
+    if ai_provider.strip() == "custom" and ai_custom_base_url.strip() \
+            and ai_custom_api_key.strip() and ai_custom_model.strip():
+        custom_provider = {"base_url": ai_custom_base_url.strip(),
+                           "api_key": ai_custom_api_key.strip(),
+                           "model": ai_custom_model.strip()}
+    elif ai_api_key.strip():
+        preset_api_key = ai_api_key.strip()
+
+    source_job_id = source_job_id.strip()
+    if source_job_id:
+        src = _get_job(source_job_id)
+        if not src and not (_job_dir(source_job_id) / "extracted.json").exists():
+            raise HTTPException(404, "کارِ منبع (کتاب) یافت نشد.")
+        job_id = uuid.uuid4().hex[:12]
+        d = _job_dir(job_id)
+        d.mkdir(parents=True, exist_ok=True)
+        with jobs_lock:
+            jobs[job_id] = {"job_id": job_id, "filename": "",
+                            "status": "queued", "progress": 0.0,
+                            "created_at": time.time(),
+                            "save_to_exam": False,
+                            "grade": grade.strip(), "subject": subject.strip(),
+                            "interactive": False,
+                            "ai_provider": ai_provider.strip(),
+                            "translate": False, "translate_lang": "fa",
+                            "send_to_telegram": send_to_telegram,
+                            "exam_questions_spec": spec}
+        _save_job_meta(job_id)
+        background_tasks.add_task(_run_exam_questions_only, job_id,
+                                  source_job_id, spec, custom_provider,
+                                  preset_api_key)
+        return {"job_id": job_id}
+
+    if file is None or not file.filename:
+        raise HTTPException(400, "either a file or source_job_id is required")
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in SUPPORTED and ext not in IMAGE_EXTS:
+        raise HTTPException(
+            400, f"Unsupported file type: {ext or '(none)'} — supported: "
+                 f"{', '.join(sorted(SUPPORTED) + sorted(IMAGE_EXTS))}")
+    data = await file.read()
+    if len(data) > MAX_BYTES:
+        raise HTTPException(413, "File is larger than 100 MB")
+    job_id = uuid.uuid4().hex[:12]
+    d = _job_dir(job_id)
+    d.mkdir(parents=True, exist_ok=True)
+    if ext in IMAGE_EXTS:
+        # A photo of the exam: wrap it into a one-page PDF so the normal
+        # PDF/OCR path (Tesseract fas+eng+ara) can read it.
+        input_path = d / "input.pdf"
+        try:
+            wrap_image_to_pdf(data, input_path)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"could not read the image: {exc}")
+    else:
+        input_path = d / ("input" + ext)
+        input_path.write_bytes(data)
+    # Exam-question jobs skip the interactive layer (no concepts needed)
+    # and Telegram delivery (the Mini App pulls the result itself).
+    _start_job(file.filename, input_path, background_tasks,
+               interactive=False, ai_provider=ai_provider.strip(),
+               custom_provider=custom_provider,
+               preset_api_key=preset_api_key,
+               send_to_telegram=send_to_telegram,
+               exam_questions_spec=spec)
     return {"job_id": job_id}
 
 
@@ -674,9 +885,28 @@ async def job_status(job_id: str):
             "error": job.get("error"),
             "save_to_exam": job.get("save_to_exam", False),
             "exam": job.get("exam"),
+            "exam_questions": job.get("exam_questions"),
             "interactive": job.get("interactive", True),
             "ai": job.get("ai"),
             "translation": job.get("translation")}
+
+
+@app.get("/api/jobs/{job_id}/exam-questions")
+async def job_exam_questions(job_id: str):
+    """The Mini App question payload for an exam-questions job (see
+    POST /api/exam-questions): questions with correct answer +
+    explanation, plus rejected rows and counts. 404 while the job is
+    still running or when the job never made questions."""
+    p = _job_dir(job_id) / "exam-questions.json"
+    if not p.exists():
+        job = _get_job(job_id)
+        if not job:
+            raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+        if job["status"] in ("queued", "processing"):
+            raise HTTPException(409, "questions are not ready yet")
+        summary = (job.get("exam_questions") or {}).get("error") or ""
+        raise HTTPException(404, "این کار سؤالی نساخت. " + summary)
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
 @app.get("/api/jobs/{job_id}/result")
