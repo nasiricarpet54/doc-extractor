@@ -7,6 +7,7 @@ from pathlib import Path
 from .docx import extract_docx
 from .documents import extract_epub, extract_html, extract_text
 from .pdf import extract_pdf
+from .xlsx import extract_xlsx
 
 EXTRACTORS = {
     ".pdf": ("pdf", extract_pdf),
@@ -16,6 +17,10 @@ EXTRACTORS = {
     ".htm": ("html", extract_html),
     ".txt": ("txt", extract_text),
     ".md": ("md", extract_text),
+    # Excel as a book (Phase 2.3): sheets become sections, tabular rows
+    # become table blocks. The old binary .xls is NOT supported —
+    # openpyxl cannot read it; re-save the file as .xlsx.
+    ".xlsx": ("xlsx", extract_xlsx),
 }
 
 SUPPORTED = sorted(EXTRACTORS)

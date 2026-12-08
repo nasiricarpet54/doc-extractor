@@ -51,7 +51,7 @@ from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.exam_questions import (ExamQuestionsError, build_exam_questions,
                                 parse_key_text, wrap_image_to_pdf)
-from app.excel_questions import (ExcelQuestionsError, MAX_EXCEL_ROWS,
+from app.excel_questions import (ExcelQuestionsError,
                                  parse_excel_questions)
 from app.inbook_questions import detect_inbook_questions
 from app.extract import SUPPORTED, extract_file
@@ -549,6 +549,7 @@ def _run_exam_questions_only(job_id: str, source_job_id: str, spec: dict,
 
 def _run_excel_questions_only(job_id: str, filename: str,
                               input_path: Path, spec: dict,
+                              ai_provider: str = "",
                               custom_provider: dict | None = None,
                               preset_api_key: str | None = None) -> None:
     """Question job over an .xlsx question bank (Mini App Phase 2.3):
@@ -568,8 +569,7 @@ def _run_excel_questions_only(job_id: str, filename: str,
     try:
         try:
             provider = resolve_provider(
-                spec.get("ai_provider") or "", custom_provider,
-                preset_api_key)
+                ai_provider or "", custom_provider, preset_api_key)
         except Exception:  # noqa: BLE001
             provider = None
         result = parse_excel_questions(
@@ -876,7 +876,7 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
     ``/api/jobs/{id}/exam-questions`` when done.
     """
     mode = (mode or "generate").strip().lower()
-    if mode not in ("generate", "extract"):
+    if mode not in ("generate", "extract", "excel"):
         raise HTTPException(400, "mode must be generate or extract")
     count = max(1, min(int(count or 8), 40))
     key_map = parse_key_text(key_text or "")
@@ -934,6 +934,33 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
     data = await file.read()
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "File is larger than 100 MB")
+    if ext == ".xlsx":
+        # An Excel question bank (Mini App Phase 2.3): parse the rows
+        # directly — no extraction step, no AI question generation.
+        # The old binary .xls is NOT supported: openpyxl cannot read
+        # it; re-save the file as .xlsx.
+        job_id = uuid.uuid4().hex[:12]
+        d = _job_dir(job_id)
+        d.mkdir(parents=True, exist_ok=True)
+        input_path = d / "input.xlsx"
+        input_path.write_bytes(data)
+        with jobs_lock:
+            jobs[job_id] = {"job_id": job_id, "filename": file.filename,
+                            "status": "queued", "progress": 0.0,
+                            "created_at": time.time(),
+                            "save_to_exam": False,
+                            "grade": grade.strip(), "subject": subject.strip(),
+                            "interactive": False,
+                            "ai_provider": ai_provider.strip(),
+                            "translate": False, "translate_lang": "fa",
+                            "send_to_telegram": False,
+                            "exam_questions_spec": spec}
+        _save_job_meta(job_id)
+        background_tasks.add_task(_run_excel_questions_only, job_id,
+                                  file.filename, input_path, spec,
+                                  ai_provider.strip(), custom_provider,
+                                  preset_api_key)
+        return {"job_id": job_id}
     job_id = uuid.uuid4().hex[:12]
     d = _job_dir(job_id)
     d.mkdir(parents=True, exist_ok=True)
