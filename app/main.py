@@ -50,6 +50,7 @@ from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.exam_questions import (ExamQuestionsError, build_exam_questions,
                                 parse_key_text, wrap_image_to_pdf)
+from app.inbook_questions import detect_inbook_questions
 from app.extract import SUPPORTED, extract_file
 from app.fetch_url import (UrlFetchError, _resolve_public_ips,
                              _validate_url, fetch_url_to_file)
@@ -314,11 +315,20 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
             # extractors name the result after the saved input file ("input.pdf");
             # show the real file name instead.
             result["filename"] = filename
+            # Chapters always (deterministic, no AI): the reader TOC and
+            # the in-book question attribution both need them, and the
+            # Mini App stores them from the job result. Never fails the
+            # extraction — an un-splittable book just gets one chapter.
+            try:
+                chapters = split_chapters(result)
+            except Exception:  # noqa: BLE001
+                logger.exception("chapter split failed for job %s", job_id)
+                chapters = []
+            result["chapters"] = chapters
             # --- interactive layer (best effort: any failure here only
             # drops the interactive extras, never the extraction) ---
             concepts = None
             translation = None
-            chapters = None
             ai_summary = None
             translation_summary = None
             job = _get_job(job_id) or {}
@@ -331,7 +341,6 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                     provider = None
                 if provider is not None:
                     try:
-                        chapters = split_chapters(result)
                         concepts = generate_concepts(provider, result,
                                                      chapters)
                         if job.get("translate"):
@@ -469,6 +478,121 @@ def _run_exam_questions_only(job_id: str, source_job_id: str, spec: dict,
     else:
         _set(job_id, status="error",
              error=summary.get("error") or "ساخت سؤال ناموفق بود.")
+
+
+def _run_inbook_only(job_id: str, source_job_id: str, spec: dict,
+                     custom_provider: dict | None = None,
+                     preset_api_key: str | None = None):
+    """In-book question job over an ALREADY-extracted job (the book
+    path): load the source job's extracted.json and run the detector
+    on it. Writes inbook-questions.json and records a summary on the
+    job (``inbook_questions``). Never raises: a failure becomes an
+    error summary, never a failed job."""
+    _set(job_id, status="processing", progress=0.0)
+    src = _job_dir(source_job_id) / "extracted.json"
+    if not src.exists():
+        _set(job_id, status="error",
+             error="کارِ منبع (کتاب) یافت نشد یا هنوز تمام نشده است.")
+        return
+    try:
+        result = json.loads(src.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        _set(job_id, status="error", error=f"خواندن نتیجهٔ کتاب ناموفق بود: {exc}")
+        return
+    job = _get_job(job_id) or {}
+    try:
+        try:
+            provider = resolve_provider(
+                job.get("ai_provider") or "", custom_provider,
+                api_key=preset_api_key)
+        except AIProviderError:
+            provider = None
+        payload = detect_inbook_questions(
+            result, spec.get("grade") or "", spec.get("subject") or "",
+            provider)
+        payload["source"]["job_id"] = source_job_id
+        (_job_dir(job_id) / "inbook-questions.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        _set(job_id, inbook_questions={
+            "status": "done", "mode": payload["mode"],
+            "accepted": payload["counts"]["accepted"],
+            "rejected": payload["counts"]["rejected"],
+            "errors": [r.get("error", "") for r in payload["rejected"]][:5]})
+    except ValueError as exc:
+        _set(job_id, inbook_questions={"status": "error", "error": str(exc)})
+    except Exception:  # noqa: BLE001
+        logger.exception("in-book questions failed for job %s", job_id)
+        _set(job_id, inbook_questions={
+            "status": "error",
+            "error": "تشخیص سؤال‌های داخل کتاب ناموفق بود؛ استخراج کتاب "
+                     "کامل است و می‌توانید دوباره تلاش کنید."})
+    job = _get_job(job_id) or {}
+    summary = job.get("inbook_questions") or {}
+    if summary.get("status") == "done":
+        _set(job_id, status="done", progress=1.0)
+    else:
+        _set(job_id, status="error",
+             error=summary.get("error") or "تشخیص سؤال ناموفق بود.")
+
+
+@app.post("/api/inbook-questions")
+async def inbook_questions_endpoint(background_tasks: BackgroundTasks,
+                                    source_job_id: str = Form(""),
+                                    grade: str = Form(""),
+                                    subject: str = Form(""),
+                                    ai_provider: str = Form(""),
+                                    ai_api_key: str = Form(""),
+                                    ai_custom_base_url: str = Form(""),
+                                    ai_custom_api_key: str = Form(""),
+                                    ai_custom_model: str = Form(""),
+                                    send_to_telegram: bool = Form(False)):
+    """Mini App Phase 2.1 — detect the questions printed inside an
+    already-converted book (``source_job_id``): end-of-chapter
+    exercises, numbered lists and four-choice items, with the correct
+    answer from the book's own key when it has one (else AI-derived
+    from the book text) and an explanation from the book text or AI.
+    Every accepted row is PENDING_REVIEW in the Mini App — this
+    endpoint never activates anything. Returns ``{"job_id": ...}``;
+    poll ``/api/jobs/{id}`` (the ``inbook_questions`` summary) and
+    fetch ``/api/jobs/{id}/inbook-questions`` when done.
+    """
+    source_job_id = source_job_id.strip()
+    if not source_job_id:
+        raise HTTPException(400, "source_job_id (the converted book's job) is required")
+    if not grade.strip() or not subject.strip():
+        raise HTTPException(400, "grade and subject are required")
+    src = _get_job(source_job_id)
+    if not src and not (_job_dir(source_job_id) / "extracted.json").exists():
+        raise HTTPException(404, "کارِ منبع (کتاب) یافت نشد.")
+    custom_provider = None
+    preset_api_key = None
+    if ai_provider.strip() == "custom" and ai_custom_base_url.strip() \
+            and ai_custom_api_key.strip() and ai_custom_model.strip():
+        custom_provider = {"base_url": ai_custom_base_url.strip(),
+                           "api_key": ai_custom_api_key.strip(),
+                           "model": ai_custom_model.strip()}
+    elif ai_api_key.strip():
+        preset_api_key = ai_api_key.strip()
+    spec = {"grade": grade.strip(), "subject": subject.strip()}
+    job_id = uuid.uuid4().hex[:12]
+    d = _job_dir(job_id)
+    d.mkdir(parents=True, exist_ok=True)
+    with jobs_lock:
+        jobs[job_id] = {"job_id": job_id, "filename": "",
+                        "status": "queued", "progress": 0.0,
+                        "created_at": time.time(),
+                        "save_to_exam": False,
+                        "grade": grade.strip(), "subject": subject.strip(),
+                        "interactive": False,
+                        "ai_provider": ai_provider.strip(),
+                        "translate": False, "translate_lang": "fa",
+                        "send_to_telegram": send_to_telegram,
+                        "exam_questions_spec": None}
+    _save_job_meta(job_id)
+    background_tasks.add_task(_run_inbook_only, job_id, source_job_id,
+                              spec, custom_provider, preset_api_key)
+    return {"job_id": job_id}
 
 
 def _start_job(filename: str, input_path: Path,
@@ -886,9 +1010,30 @@ async def job_status(job_id: str):
             "save_to_exam": job.get("save_to_exam", False),
             "exam": job.get("exam"),
             "exam_questions": job.get("exam_questions"),
+            "inbook_questions": job.get("inbook_questions"),
             "interactive": job.get("interactive", True),
             "ai": job.get("ai"),
             "translation": job.get("translation")}
+
+
+@app.get("/api/jobs/{job_id}/inbook-questions")
+async def job_inbook_questions(job_id: str):
+    """The Mini App in-book payload for an in-book job (see POST
+    /api/inbook-questions): questions printed inside the book, with
+    answer_source + options_source, plus rejected rows and counts.
+    404 while the job is still running or when the job found no
+    questions path (a book with no questions still returns a payload
+    with 0 questions once done)."""
+    p = _job_dir(job_id) / "inbook-questions.json"
+    if not p.exists():
+        job = _get_job(job_id)
+        if not job:
+            raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+        if job["status"] in ("queued", "processing"):
+            raise HTTPException(409, "questions are not ready yet")
+        summary = (job.get("inbook_questions") or {}).get("error") or ""
+        raise HTTPException(404, "این کار سؤالی پیدا نکرد. " + summary)
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
 @app.get("/api/jobs/{job_id}/exam-questions")

@@ -109,7 +109,7 @@ def _digits(text: str) -> str:
 
 
 def _norm_option_letter(raw: str) -> str | None:
-    return _OPTION_LETTERS.get(_clean(raw).replace(" ", ""))
+    return _OPTION_LETTERS.get(_clean(raw).replace(" ", "").upper())
 
 
 def validate_miniapp_question(q: dict) -> str | None:
@@ -147,7 +147,7 @@ def validate_miniapp_question(q: dict) -> str | None:
 _KEY_HEAD_RE = re.compile(
     r"^\s*(پاسخنامه|پاسخ‌نامه|کلید\s*(سؤالات|سوالات|پاسخ‌ها)?|جواب[‌\s]*های\s*درست)\s*[:：\-]?\s*(.*)$")
 _KEY_PAIR_RE = re.compile(
-    r"([0-9۰-۹٠-٩]+)\s*[-–—:.)\s]+\s*(الف|ب|ج|د|[A-Da-d]|[1-4۱-۴])")
+    r"([0-9۰-۹٠-٩]+)\s*[-–—:.)\s]+\s*(الف|ب|ج|د|[A-Da-d]|[1-4۱-۴])(?![آ-یa-zA-Z])")
 
 
 def parse_key_text(text: str) -> dict[int, str]:
@@ -263,10 +263,12 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
         opts = cur["options"]
         cur["question_text"] = cur["question_text"].strip()
         if not cur["question_text"]:
-            rejected.append({"number": cur["number"], "error": "empty stem"})
+            rejected.append({"number": cur["number"], "error": "empty stem",
+                             "source_page": cur["source_page"]})
         elif len(opts) < 4:
             rejected.append({"number": cur["number"],
-                             "error": f"only {len(opts)} option(s) found"})
+                             "error": f"only {len(opts)} option(s) found",
+                             "source_page": cur["source_page"]})
         else:
             cur["option_a"], cur["option_b"], cur["option_c"], cur["option_d"] = (
                 opts[0], opts[1], opts[2], opts[3])
@@ -294,7 +296,7 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 key.update(parse_key_text(line))
                 continue
         m = _OPT_RE.match(line)
-        if m and cur is not None:
+        if m and cur is not None and len(cur["options"]) < 4:
             letter = _norm_option_letter(m.group(1))
             text = _option_text(m.group(2))
             if letter and text:
@@ -306,7 +308,8 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
             continue
         # All four options on one line (some PDFs lay them out in a row):
         # split the line at each option marker.
-        if cur is not None and len(_OPT_INLINE_RE.findall(line)) >= 2:
+        if cur is not None and len(cur["options"]) < 4 \
+                and len(_OPT_INLINE_RE.findall(line)) >= 2:
             parts = _OPT_INLINE_RE.split(line)
             # split() yields [before, letter, text, letter, text, ...]
             for i in range(1, len(parts) - 1, 2):

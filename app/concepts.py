@@ -57,6 +57,22 @@ def _is_chapter_heading(text: str) -> bool:
     return head.startswith("فصل") and len(head) > 5
 
 
+def _printed_page(digit_str: str) -> int | None:
+    """The printed page number as the TOC itself writes it (Persian /
+    Arabic digits -> Latin). The digit-reversal in ``assign_start_pages``
+    is only for finding the PDF page — the printed number is read as-is."""
+    lat = "".join(
+        str("۰۱۲۳۴۵۶۷۸۹".index(ch)) if ch in "۰۱۲۳۴۵۶۷۸۹"
+        else str("٠١٢٣٤٥٦٧٨٩".index(ch)) if ch in "٠١٢٣٤٥٦٧٨٩"
+        else ch if ch.isdigit() else ""
+        for ch in (digit_str or ""))
+    try:
+        value = int(lat)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 def _chapters_from_toc(result: dict) -> list[dict]:
     """Chapters from the book's contents list: lessons grouped by their
     enclosing «فصل ...» (the exam bundle's proven TOC machinery)."""
@@ -81,10 +97,13 @@ def _chapters_from_toc(result: dict) -> list[dict]:
         if current is None or (fasl and fasl != current["title"]):
             if current is not None:
                 current["end_page"] = starts[i] - 1
+            # Printed page from the TOC digit itself (the digit-reversal
+            # in assign_start_pages only finds the PDF page).
             current = {"index": len(chapters) + 1,
                        "title": fasl or "مقدمه",
                        "start_page": starts[i],
-                       "end_page": total_pages}
+                       "end_page": total_pages,
+                       "printed_page": _printed_page(lesson.get("digit_str", ""))}
             chapters.append(current)
         elif not current["title"] or current["title"] == "مقدمه":
             if fasl:
@@ -121,7 +140,8 @@ def _chapters_from_body(result: dict, toc_pages: set[int]) -> list[dict]:
         if end < start:
             continue
         chapters.append({"index": len(chapters) + 1, "title": title,
-                         "start_page": start, "end_page": end})
+                         "start_page": start, "end_page": end,
+                         "printed_page": None})
     return chapters
 
 
@@ -150,7 +170,8 @@ def split_chapters(result: dict) -> list[dict]:
         return chapters
     return [{"index": 1,
              "title": (result.get("filename") or "کتاب").strip(),
-             "start_page": first, "end_page": last}]
+             "start_page": first, "end_page": last,
+             "printed_page": None}]
 
 
 def chapter_text(result: dict, chapter: dict) -> str:

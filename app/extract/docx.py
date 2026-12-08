@@ -12,11 +12,13 @@ from pathlib import Path
 
 from docx import Document
 from docx.document import Document as DocxDocument
+from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 from .common import (clean_text, count_words, detect_lang, make_style,
                      normalize_text)
+from .paginate import paginate_blocks
 
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
@@ -77,6 +79,20 @@ def _heading_level(style_name: str) -> int | None:
     return None
 
 
+def _para_page_break_before(p: Paragraph) -> bool:
+    """Explicit Word page break: ``w:br type="page"`` inside the
+    paragraph, or ``w:pageBreakBefore`` on its properties. A cached
+    ``w:lastRenderedPageBreak`` is NOT one — Word re-flows it."""
+    p_el = p._p
+    p_pr = p_el.pPr
+    if p_pr is not None and p_pr.find(qn("w:pageBreakBefore")) is not None:
+        return True
+    for br in p_el.iter():
+        if br.tag.endswith("}br") and br.get(qn("w:type")) == "page":
+            return True
+    return False
+
+
 def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
     images_dir = out_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
@@ -111,22 +127,32 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
     total_words = 0
     total_tables = 0
     img_idx = 0
+    # An empty paragraph holding only a page break still breaks the page:
+    # remember it for the next real block.
+    pending_break = False
     for el in _iter_body(doc):
         if isinstance(el, Paragraph):
+            has_break = _para_page_break_before(el)
             text = clean_text(normalize_text(el.text))
             if not text:
+                if has_break:
+                    pending_break = True
                 continue
             # image anchored in this paragraph?
             has_img = any(n.tag.endswith("}blip") for n in el._p.iter())
             level = _heading_level(el.style.name if el.style else "")
             if level:
-                blocks.append({"type": "heading", "level": level, "text": text,
-                               "lang": detect_lang(text),
-                               "style": _paragraph_style(el, text)})
+                blk: dict = {"type": "heading", "level": level, "text": text,
+                             "lang": detect_lang(text),
+                             "style": _paragraph_style(el, text)}
             else:
-                blocks.append({"type": "text", "text": text, "lang": detect_lang(text),
-                               "style": _paragraph_style(el, text)})
+                blk = {"type": "text", "text": text, "lang": detect_lang(text),
+                       "style": _paragraph_style(el, text)}
                 total_words += count_words(text)
+            if has_break or pending_break:
+                blk["page_break_before"] = True
+            pending_break = False
+            blocks.append(blk)
             if has_img and img_idx < len(images):
                 img_idx += 1
                 im = images[img_idx - 1]
@@ -142,10 +168,22 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
                 total_words += sum(count_words(c) for r in rows for c in r)
     if progress_cb:
         progress_cb(1, 1)
+    # Logical pagination (Phase 2.1): explicit breaks, chapter
+    # boundaries, ~2800-char budget — block-level only, never mid-text.
+    pages = paginate_blocks(blocks)
+    # Images live on the page their block lands on (not always page 1).
+    image_page = {}
+    for page in pages:
+        for b in page["blocks"]:
+            if b.get("type") == "image" and b.get("image_id"):
+                image_page[b["image_id"]] = page["page"]
+    for im in images:
+        if im["id"] in image_page:
+            im["page"] = image_page[im["id"]]
     return {
         "filename": path.name, "filetype": "docx",
-        "pages": [{"page": 1, "blocks": blocks}],
+        "pages": pages,
         "images": images,
-        "stats": {"pages": 1, "words": total_words,
+        "stats": {"pages": len(pages), "words": total_words,
                   "images": len(images), "tables": total_tables},
     }

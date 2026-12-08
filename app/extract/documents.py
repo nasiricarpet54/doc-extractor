@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup, Tag
 
 from .common import (clean_text, count_words, detect_lang, make_style,
                      normalize_text)
+from .paginate import paginate_blocks
 
 BLOCK_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre",
               "blockquote", "table", "img", "figcaption"]
@@ -320,9 +321,13 @@ def extract_text(path: Path, out_dir: Path, progress_cb=None) -> dict:
     flush()
     if progress_cb:
         progress_cb(1, 1)
+    # Logical pagination (Phase 2.1): chapter boundaries + ~2800-char
+    # budget, block-level only. TXT has no headings, so only the budget
+    # applies there; MD headings split at «فصل» like Word does.
+    pages = paginate_blocks(blocks)
     return {
         "filename": path.name, "filetype": path.suffix.lstrip(".").lower(),
-        "pages": [{"page": 1, "blocks": blocks}],
+        "pages": pages,
         "images": [],
-        "stats": {"pages": 1, "words": words, "images": 0, "tables": tables},
+        "stats": {"pages": len(pages), "words": words, "images": 0, "tables": tables},
     }
