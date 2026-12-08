@@ -222,6 +222,19 @@ def test_build_generate_from_book_spans(monkeypatch):
     assert all(validate_miniapp_question(q) is None for q in out["questions"])
 
 
+def test_interleave_by_difficulty():
+    import app.exam_questions as eq
+    rows = [{"difficulty": d} for d in
+            ["easy", "easy", "easy", "medium", "medium", "medium", "hard", "hard"]]
+    got = [r["difficulty"] for r in eq._interleave_by_difficulty(rows)]
+    assert got == ["easy", "medium", "hard", "easy", "medium", "hard",
+                   "easy", "medium"]
+    # Taking the first 4 of an interleaved batch keeps the mix.
+    assert got[:4].count("easy") == 2
+    assert got[:4].count("medium") == 1
+    assert got[:4].count("hard") == 1
+
+
 def test_chunk_with_pages_tracks_source_page():
     pages = [{"page": 1, "blocks": [{"type": "text", "text": "الف " * 500}]},
              {"page": 2, "blocks": [{"type": "text", "text": "ب " * 500}]},

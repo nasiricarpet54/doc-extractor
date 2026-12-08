@@ -640,6 +640,25 @@ def _explain_batch(provider: Provider, rows: list[dict]) -> dict[int, str]:
     return out
 
 
+def _interleave_by_difficulty(rows: list[dict]) -> list[dict]:
+    """Round-robin rows across difficulties (easy, medium, hard, ...).
+
+    The model returns a batch easy-first, so taking the first N rows of
+    a batch would skew easy when the per-chapter cap is smaller than
+    the batch. Interleaving keeps the TVTO mix (40/40/20) even when
+    only part of a batch is used.
+    """
+    buckets: dict[str, list[dict]] = {"easy": [], "medium": [], "hard": []}
+    for row in rows:
+        buckets.setdefault(row["difficulty"], []).append(row)
+    out: list[dict] = []
+    while any(buckets.values()):
+        for diff in ("easy", "medium", "hard"):
+            if buckets[diff]:
+                out.append(buckets[diff].pop(0))
+    return out
+
+
 def _generate_from_chunks(provider: Provider, chunks: list[dict],
                           grade: str, subject: str, chapter: str,
                           count: int) -> tuple[list[dict], list[dict]]:
@@ -667,9 +686,8 @@ def _generate_from_chunks(provider: Provider, chunks: list[dict],
         idx += 1
         if not isinstance(data, list):
             continue
+        batch_rows: list[dict] = []
         for item in data:
-            if len(questions) >= count:
-                break
             row = _validate_generated(item, grade, subject, chapter, chunk["start_page"])
             if row is None:
                 rejected.append({"error": "invalid model row (missing text/options/correct/explanation)"})
@@ -678,6 +696,10 @@ def _generate_from_chunks(provider: Provider, chunks: list[dict],
             if norm in seen:
                 continue
             seen.add(norm)
+            batch_rows.append(row)
+        for row in _interleave_by_difficulty(batch_rows):
+            if len(questions) >= count:
+                break
             questions.append(row)
     return questions, rejected
 
