@@ -269,13 +269,15 @@ def test_save_ai_key_rejects_bad_provider(tmp_path, monkeypatch,
 def test_generation_failure_never_fails_extraction(isolated_jobs,
                                                    monkeypatch):
     """A provider that blows up mid-generation still leaves a complete
-    plain extraction behind."""
+    plain extraction behind — and both AI endpoints fail VISIBLY (503
+    with the recorded reason) instead of silently producing nothing."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
 
     def boom(*args, **kwargs):
         raise RuntimeError("provider down")
 
     monkeypatch.setattr(main_mod, "generate_concepts", boom)
+    monkeypatch.setattr(main_mod, "generate_key_points", boom)
     with TestClient(app) as client:
         job_id = _upload_and_wait(client)
         s = client.get(f"/api/jobs/{job_id}").json()
@@ -284,3 +286,64 @@ def test_generation_failure_never_fails_extraction(isolated_jobs,
         book = client.get(f"/api/jobs/{job_id}/book.html").text
         assert "concepts-data" not in book
         assert "نقشه" in book
+        for path in ("concepts", "keypoints"):
+            r = client.get(f"/api/jobs/{job_id}/{path}")
+            assert r.status_code == 503, r.text
+            assert "failed" in r.json()["detail"]
+
+
+def test_keypoints_endpoint_with_fake_provider(isolated_jobs, monkeypatch):
+    """With a configured provider the job generates key points, the
+    /keypoints endpoint serves them, and ai_status records ok."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    def fake_concepts(provider, result, chapters):
+        return {"concepts": {}, "by_chapter": []}
+
+    def fake_key_points(provider, result, chapters):
+        return {"chapters": [{
+            "chapter": chapters[0]["title"],
+            "start_page": chapters[0]["start_page"],
+            "end_page": chapters[0]["end_page"],
+            "points": ["نقشه یعنی تصویر کوچک‌شده از یک جا است."],
+            "important_sentences": [
+                {"sentence": "نقشه یعنی تصویر کوچک‌شده از یک جا است.",
+                 "page": 1}],
+        }]}
+
+    monkeypatch.setattr(main_mod, "generate_concepts", fake_concepts)
+    monkeypatch.setattr(main_mod, "generate_key_points", fake_key_points)
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client, data={"ai_provider": "gemini"})
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["status"] == "done"
+        assert s["ai"]["key_points"] == 1
+        kp = client.get(f"/api/jobs/{job_id}/keypoints")
+        assert kp.status_code == 200, kp.text
+        assert kp.json()["chapters"][0]["points"] == [
+            "نقشه یعنی تصویر کوچک‌شده از یک جا است."]
+        assert kp.json()["chapters"][0]["important_sentences"][0]["page"] == 1
+        result = client.get(f"/api/jobs/{job_id}/result").json()
+        assert result["ai_status"]["key_points"] == "ok"
+        assert result["ai_status"]["concepts"] == (
+            "empty: the model produced no valid concepts")
+
+
+def test_keypoints_endpoint_no_key_is_503_visible(isolated_jobs, monkeypatch):
+    """No provider configured -> extraction still works and stays
+    plain, but the AI endpoints fail VISIBLY (503 with the reason),
+    never silently."""
+    for var in ("GEMINI_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client)
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["status"] == "done"
+        assert s["ai"] is None
+        for path in ("concepts", "keypoints"):
+            r = client.get(f"/api/jobs/{job_id}/{path}")
+            assert r.status_code == 503, r.text
+            assert "no AI provider" in r.json()["detail"]
+        # A job that never existed is still a plain 404.
+        assert client.get("/api/jobs/nope/keypoints").status_code == 404
+        assert client.get("/api/jobs/nope/concepts").status_code == 404

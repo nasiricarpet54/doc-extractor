@@ -1,9 +1,21 @@
-"""AI generation for the interactive book: concept popups + translation.
+"""AI generation for the interactive book: concept popups, chapter key
+points + important sentences, and translation.
 
-Both run per chapter, at extraction time, through the provider layer.
-Nothing here ever raises into the extraction flow: a failed chapter
-simply stays without concepts (or without translation for its pages)
-and the book renders exactly like today's plain book.
+All three run per chapter, at extraction time, through the provider
+layer. Nothing here ever raises into the extraction flow: a failed
+chapter simply stays without its AI extras and the book renders
+exactly like today's plain book (the Mini App falls back to
+deterministic sentences from the book text for key points, and to no
+keywords when concepts are missing).
+
+Key points
+----------
+One call per chapter: at most 8 short bullets + at most 5 important
+sentences quoted verbatim from the chapter text. Every item is
+validated on the server before it is kept: a key point is kept only
+when at least half of its content words appear in the chapter text,
+and an important sentence only when it appears verbatim (normalized)
+in the chapter text, with its page located from the chapter's pages.
 
 Concepts
 --------
@@ -39,7 +51,11 @@ from app.concepts import (
 
 logger = logging.getLogger("doc_extractor_ai")
 
-__all__ = ["generate_concepts", "parse_json_response", "translate_book"]
+__all__ = ["generate_concepts", "generate_key_points", "parse_json_response",
+           "translate_book"]
+
+MAX_KEY_POINTS_PER_CHAPTER = 8
+MAX_IMPORTANT_SENTENCES_PER_CHAPTER = 5
 
 LANG_NAMES = {"fa": "فارسی", "en": "English", "ar": "العربية"}
 
@@ -194,6 +210,129 @@ def generate_concepts(provider: Provider | None, result: dict,
         })
         logger.info("concepts: chapter %s (%s): %d concepts",
                     chapter["index"], chapter["title"], len(chapter_ids))
+    return out
+
+
+def _key_points_prompt(book_title: str, chapter: dict, text: str) -> str:
+    return (
+        f"متن زیر، متن کامل یک فصل از کتاب «{book_title}» است.\n"
+        "مهم‌ترین نکات این فصل را برای مطالعه و مرور بنویس (حداکثر "
+        f"{MAX_KEY_POINTS_PER_CHAPTER} نکته).\n"
+        "همچنین مهم‌ترین جمله‌های متن را عیناً نقل کن (حداکثر "
+        f"{MAX_IMPORTANT_SENTENCES_PER_CHAPTER} جمله) — این جمله‌ها در کتاب "
+        "هایلایت می‌شوند.\n"
+        f"متن فصل:\n«{text}»\n"
+        "خروجی فقط JSON باشد، بدون هیچ متن دیگری:\n"
+        '{"key_points": ["نکتهٔ اول...", "..."], '
+        '"important_sentences": ["جملهٔ عین متن...", "..."]}\n'
+        "قوانین:\n"
+        "- هر نکته فقط از همین متن باشد؛ هیچ واقعیتی از بیرون متن اضافه نکن.\n"
+        "- هر نکته حداکثر ۲ جملهٔ کوتاه باشد.\n"
+        "- important_sentences باید عیناً (با همان نیم‌فاصله و نقطه‌گذاری) "
+        "از متن فصل نقل شده باشد؛ جمله‌ای که در متن نیست نیاور.\n"
+        "- اگر نکتهٔ مهمی در متن نیست، key_points را خالی بگذار؛ چیزی نساز."
+    )
+
+
+def _content_words(text: str) -> list[str]:
+    """Normalized content words (length >= 2) for the grounding check."""
+    return re.findall(r"[آ-یa-zA-Z0-9۰-۹٠-٩]{2,}", normalize_term(text))
+
+
+def _validate_key_points(parsed, chapter_norm: str, chapter_words: set[str],
+                         page_norms: dict[int, str]) -> dict:
+    """Keep only grounded key points + verbatim important sentences.
+
+    A key point is kept when at least half of its content words appear
+    in the chapter text (catches invented facts); an important sentence
+    is kept only when it appears verbatim in the chapter text, and its
+    page is the first page holding it."""
+    if not isinstance(parsed, dict):
+        return {"points": [], "important_sentences": []}
+    points: list[str] = []
+    seen: set[str] = set()
+    for item in (parsed.get("key_points") or [])[:MAX_KEY_POINTS_PER_CHAPTER]:
+        if not isinstance(item, str):
+            continue
+        point = item.strip()
+        if not point or len(point) > 400 or _sentence_count(point) > 2:
+            continue
+        norm = normalize_term(point)
+        if not norm or norm in seen:
+            continue
+        words = _content_words(point)
+        if len(words) < 2:
+            continue
+        if sum(1 for w in words if w in chapter_words) * 2 < len(words):
+            continue
+        seen.add(norm)
+        points.append(point)
+    sentences: list[dict] = []
+    seen_s: set[str] = set()
+    for item in (parsed.get("important_sentences") or [])[:MAX_IMPORTANT_SENTENCES_PER_CHAPTER]:
+        if not isinstance(item, str):
+            continue
+        sentence = item.strip()
+        if not sentence or len(sentence) > 220:
+            continue
+        norm = normalize_term(sentence)
+        if not norm or norm in seen_s:
+            continue
+        if norm not in chapter_norm:
+            continue  # must be quoted verbatim from the chapter
+        page = None
+        for pno, ptext in sorted(page_norms.items()):
+            if norm in ptext:
+                page = pno
+                break
+        seen_s.add(norm)
+        sentences.append({"sentence": sentence, "page": page})
+    return {"points": points, "important_sentences": sentences}
+
+
+def generate_key_points(provider: Provider | None, result: dict,
+                        chapters: list[dict]) -> dict:
+    """Key points + important sentences per chapter (one AI call each).
+
+    Returns {"chapters": [{chapter, start_page, end_page, points: [],
+    important_sentences: [{sentence, page}]}]}. Empty when there is no
+    provider or every call fails — the caller falls back to
+    deterministic sentences from the book text (verbatim, never
+    invented)."""
+    out = {"chapters": []}
+    if provider is None or not chapters:
+        return out
+    book_title = (result.get("filename") or "کتاب").strip()
+    for chapter in chapters:
+        text = chapter_text(result, chapter)
+        if not text.strip():
+            continue
+        chapter_norm = normalize_term(text)
+        chapter_words = set(_content_words(text))
+        page_norms = {p: normalize_term(t)
+                      for p, t in chapter_page_texts(result, chapter).items()}
+        prompt = _key_points_prompt(book_title, chapter, text)
+        try:
+            raw = complete(provider, CONCEPT_SYSTEM, prompt)
+        except AIProviderError as exc:
+            logger.warning("key points: chapter %s failed: %s",
+                           chapter["index"], exc)
+            continue
+        parsed = parse_json_response(raw)
+        kept = _validate_key_points(parsed, chapter_norm, chapter_words,
+                                    page_norms)
+        if not kept["points"] and not kept["important_sentences"]:
+            continue
+        out["chapters"].append({
+            "chapter": chapter["title"],
+            "start_page": chapter["start_page"],
+            "end_page": chapter["end_page"],
+            "points": kept["points"],
+            "important_sentences": kept["important_sentences"],
+        })
+        logger.info("key points: chapter %s (%s): %d points, %d sentences",
+                    chapter["index"], chapter["title"],
+                    len(kept["points"]), len(kept["important_sentences"]))
     return out
 
 

@@ -41,7 +41,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.ai_generate import LANG_NAMES, generate_concepts, translate_book
+from app.ai_generate import (LANG_NAMES, generate_concepts,
+                             generate_key_points, translate_book)
 from app.ai_provider import (AIProviderError, configured_providers,
                              default_provider, delete_saved_key,
                              list_all_providers, list_providers,
@@ -50,6 +51,8 @@ from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.exam_questions import (ExamQuestionsError, build_exam_questions,
                                 parse_key_text, wrap_image_to_pdf)
+from app.excel_questions import (ExcelQuestionsError, MAX_EXCEL_ROWS,
+                                 parse_excel_questions)
 from app.inbook_questions import detect_inbook_questions
 from app.extract import SUPPORTED, extract_file
 from app.fetch_url import (UrlFetchError, _resolve_public_ips,
@@ -212,10 +215,11 @@ def _progress(job_id: str):
 def _write_outputs(job_id: str, result: dict,
                    concepts: dict | None = None,
                    translation: dict | None = None,
-                   chapters: list[dict] | None = None) -> None:
+                   chapters: list[dict] | None = None,
+                   key_points: dict | None = None) -> None:
     """Write extracted.json, full.txt, document.md, book.html,
-    document.docx, tables/*.csv — plus concepts.json and translated.txt
-    when the interactive layer produced them."""
+    document.docx, tables/*.csv — plus concepts.json, keypoints.json
+    and translated.txt when the interactive layer produced them."""
     d = _job_dir(job_id)
     (d / "extracted.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -225,6 +229,10 @@ def _write_outputs(job_id: str, result: dict,
     if concepts:
         (d / "concepts.json").write_text(
             json.dumps(concepts, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    if key_points:
+        (d / "keypoints.json").write_text(
+            json.dumps(key_points, ensure_ascii=False, indent=2),
             encoding="utf-8")
     if translation:
         parts: list[str] = []
@@ -337,10 +345,19 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                 result["search"] = {"pages": [], "index": {}}
             # --- interactive layer (best effort: any failure here only
             # drops the interactive extras, never the extraction) ---
+            # Each AI step records its own status in result["ai_status"]
+            # ("ok" / "skipped: ..." / "failed: ..." / "empty: ...") so
+            # a missing key or a failed call is VISIBLE (the /concepts
+            # and /keypoints endpoints answer 503 with the reason)
+            # instead of silently producing nothing — and nothing here
+            # ever invents content: the Mini App falls back to verbatim
+            # sentences from the book text when the AI step is missing.
             concepts = None
             translation = None
+            key_points = None
             ai_summary = None
             translation_summary = None
+            ai_status: dict[str, str] = {}
             job = _get_job(job_id) or {}
             if job.get("interactive", True):
                 try:
@@ -349,33 +366,73 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                         api_key=preset_api_key)
                 except AIProviderError:
                     provider = None
-                if provider is not None:
+                if provider is None:
+                    # resolve_provider returns None (no raise) when the
+                    # choice cannot be satisfied — e.g. no key
+                    # configured and none supplied.
+                    ai_status = {
+                        "concepts": "skipped: no AI provider is configured for this job",
+                        "key_points": "skipped: no AI provider is configured for this job",
+                    }
+                else:
                     try:
                         concepts = generate_concepts(provider, result,
                                                      chapters)
-                        if job.get("translate"):
-                            lang = job.get("translate_lang") or "fa"
-                            if lang not in LANG_NAMES:
-                                lang = "fa"
-                            translation = translate_book(
-                                provider, result, chapters, lang)
-                        ai_summary = {
-                            "concepts": len((concepts or {}).get("concepts") or {}),
-                            "chapters": len(chapters or []),
-                            "provider": provider.id,
-                        }
-                        translation_summary = {
-                            "available": bool(translation),
-                            "lang": (translation or {}).get("lang"),
-                        }
+                        ai_status["concepts"] = (
+                            "ok" if (concepts or {}).get("concepts")
+                            else "empty: the model produced no valid concepts")
                     except Exception:  # noqa: BLE001
                         logger.exception(
                             "interactive generation failed for job %s",
                             job_id)
                         concepts = None
-                        translation = None
+                        ai_status["concepts"] = (
+                            "failed: concept generation raised an error "
+                            "(see the server log)")
+                    try:
+                        key_points = generate_key_points(provider, result,
+                                                         chapters)
+                        ai_status["key_points"] = (
+                            "ok" if (key_points or {}).get("chapters")
+                            else "empty: the model produced no valid key points")
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "key-point generation failed for job %s",
+                            job_id)
+                        key_points = None
+                        ai_status["key_points"] = (
+                            "failed: key-point generation raised an error "
+                            "(see the server log)")
+                    if job.get("translate"):
+                        lang = job.get("translate_lang") or "fa"
+                        if lang not in LANG_NAMES:
+                            lang = "fa"
+                        try:
+                            translation = translate_book(
+                                provider, result, chapters, lang)
+                        except Exception:  # noqa: BLE001
+                            logger.exception(
+                                "translation failed for job %s", job_id)
+                            translation = None
+                        translation_summary = {
+                            "available": bool(translation),
+                            "lang": (translation or {}).get("lang"),
+                        }
+                    # Only when at least one AI step produced something:
+                    # a total failure keeps ai=None (the plain-book
+                    # contract) while ai_status still records why.
+                    if (concepts or {}).get("concepts") or (key_points or {}).get("chapters"):
+                        ai_summary = {
+                            "concepts": len((concepts or {}).get("concepts") or {}),
+                            "key_points": len((key_points or {}).get("chapters") or []),
+                            "chapters": len(chapters or []),
+                            "provider": provider.id,
+                        }
+            if ai_status:
+                result["ai_status"] = ai_status
             _write_outputs(job_id, result, concepts=concepts,
-                           translation=translation, chapters=chapters)
+                           translation=translation, chapters=chapters,
+                           key_points=key_points)
             _build_zip(job_id)
             job = _get_job(job_id) or {}
             if job.get("save_to_exam"):
@@ -488,6 +545,56 @@ def _run_exam_questions_only(job_id: str, source_job_id: str, spec: dict,
     else:
         _set(job_id, status="error",
              error=summary.get("error") or "ساخت سؤال ناموفق بود.")
+
+
+def _run_excel_questions_only(job_id: str, filename: str,
+                              input_path: Path, spec: dict,
+                              custom_provider: dict | None = None,
+                              preset_api_key: str | None = None) -> None:
+    """Question job over an .xlsx question bank (Mini App Phase 2.3):
+    no extraction, just parse the workbook rows into exam-questions.json
+    and record a summary on the job (``exam_questions``). Never raises:
+    a failure becomes an error summary, never a failed job. Difficulty
+    cells that are empty or unknown are classified by ONE batched AI
+    call (grounded in the question text only); when AI is unavailable
+    the row keeps «medium» and a visible warning is recorded."""
+    _set(job_id, status="processing", progress=0.0)
+    try:
+        data = input_path.read_bytes()
+    except Exception as exc:  # noqa: BLE001
+        _set(job_id, status="error",
+             error=f"خواندن فایل اکسل ناموفق بود: {exc}")
+        return
+    try:
+        try:
+            provider = resolve_provider(
+                spec.get("ai_provider") or "", custom_provider,
+                preset_api_key)
+        except Exception:  # noqa: BLE001
+            provider = None
+        result = parse_excel_questions(
+            data, filename,
+            defaults={"grade": spec.get("grade") or "",
+                      "subject": spec.get("subject") or "",
+                      "chapter": spec.get("chapter") or ""},
+            provider=provider)
+    except ExcelQuestionsError as exc:
+        _set(job_id, status="error", error=str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("excel question parse failed for job %s", job_id)
+        _set(job_id, status="error", error=f"خواندن اکسل ناموفق بود: {exc}")
+        return
+    out = _job_dir(job_id) / "exam-questions.json"
+    out.write_text(json.dumps(result, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    counts = result.get("counts") or {}
+    _set(job_id, status="done", progress=1.0,
+         exam_questions={"status": "done",
+                         "mode": "excel",
+                         "accepted": counts.get("accepted", 0),
+                         "rejected": counts.get("rejected", 0),
+                         "warnings": len(result.get("warnings") or [])})
 
 
 def _run_inbook_only(job_id: str, source_job_id: str, spec: dict,
@@ -684,9 +791,9 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                            translate_lang: str = Form("fa"),
                            send_to_telegram: bool = Form(True)):
     ext = Path(file.filename or "").suffix.lower()
-    if ext not in SUPPORTED:
+    if ext not in SUPPORTED and ext not in IMAGE_EXTS:
         raise HTTPException(400, f"Unsupported file type: {ext or '(none)'} — "
-                                 f"supported: {', '.join(SUPPORTED)}")
+                                 f"supported: {', '.join(sorted(SUPPORTED) + sorted(IMAGE_EXTS))}")
     _require_exam_fields(save_to_exam, grade, subject)
     data = await file.read()
     if len(data) > MAX_BYTES:
@@ -694,8 +801,17 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
     job_id = uuid.uuid4().hex[:12]
     d = _job_dir(job_id)
     d.mkdir(parents=True, exist_ok=True)
-    input_path = d / ("input" + ext)
-    input_path.write_bytes(data)
+    if ext in IMAGE_EXTS:
+        # A photo of a book page (Phase 2.3: image-page books): wrap it
+        # into a one-page PDF so the normal PDF/OCR path can read it.
+        input_path = d / "input.pdf"
+        try:
+            wrap_image_to_pdf(data, input_path)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(400, f"could not read the image: {exc}")
+    else:
+        input_path = d / ("input" + ext)
+        input_path.write_bytes(data)
     # a one-off AI key for this extraction only: in-memory, never
     # stored, never logged — a custom provider's key, or a preset
     # provider's key typed into the web panel
@@ -1026,6 +1142,23 @@ async def job_status(job_id: str):
             "translation": job.get("translation")}
 
 
+def _ai_step_reason(job_id: str, step: str) -> str | None:
+    """The recorded reason an AI step produced nothing ("skipped: ...",
+    "failed: ...", "empty: ..."), or None when the step succeeded or
+    never ran. The reason lives in result["ai_status"] (extracted.json)
+    so it survives a restart — a missing key or a failed call must
+    fail VISIBLY, never silently produce nothing."""
+    try:
+        extracted = json.loads(
+            (_job_dir(job_id) / "extracted.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    reason = (extracted.get("ai_status") or {}).get(step)
+    if reason and reason != "ok":
+        return reason
+    return None
+
+
 @app.get("/api/jobs/{job_id}/concepts")
 async def job_concepts(job_id: str):
     """The Mini App keyword payload for a converted book: concepts.json
@@ -1033,7 +1166,9 @@ async def job_concepts(job_id: str):
     the interactive layer — one AI call per chapter, grounded in the
     chapter text, the term verbatim in the text. 404 when the job
     never ran with interactive=true or produced no concepts; 409
-    while the job is still running."""
+    while the job is still running; 503 with the recorded reason when
+    the AI step visibly failed (no provider configured, call failed,
+    or the model produced nothing valid)."""
     p = _job_dir(job_id) / "concepts.json"
     if not p.exists():
         job = _get_job(job_id)
@@ -1041,8 +1176,38 @@ async def job_concepts(job_id: str):
             raise HTTPException(404, "کاری با این شناسه یافت نشد.")
         if job["status"] in ("queued", "processing"):
             raise HTTPException(409, "concepts are not ready yet")
+        reason = _ai_step_reason(job_id, "concepts")
+        if reason:
+            raise HTTPException(503, reason)
         raise HTTPException(
             404, "این کار مفهومی نساخت (شاید بدون لایهٔ تعاملی تبدیل شده است).")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
+
+
+@app.get("/api/jobs/{job_id}/keypoints")
+async def job_keypoints(job_id: str):
+    """The Mini App key-points payload for a converted book:
+    keypoints.json ({chapters: [{chapter, start_page, end_page,
+    points: [], important_sentences: [{sentence, page}]}]}) produced
+    by the interactive layer — one AI call per chapter, grounded in
+    the chapter text (points share their words with the chapter;
+    sentences are quoted verbatim). 404 when the job never ran with
+    interactive=true or produced no key points; 409 while the job is
+    still running; 503 with the recorded reason when the AI step
+    visibly failed (no provider configured, call failed, or the model
+    produced nothing valid)."""
+    p = _job_dir(job_id) / "keypoints.json"
+    if not p.exists():
+        job = _get_job(job_id)
+        if not job:
+            raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+        if job["status"] in ("queued", "processing"):
+            raise HTTPException(409, "key points are not ready yet")
+        reason = _ai_step_reason(job_id, "key_points")
+        if reason:
+            raise HTTPException(503, reason)
+        raise HTTPException(
+            404, "این کار نکتهٔ کلیدی نساخت (شاید بدون لایهٔ تعاملی تبدیل شده است).")
     return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
