@@ -174,6 +174,54 @@ def test_build_extract_with_stub_explanations():
     assert validate_miniapp_question(q) is None
 
 
+def test_chapter_spans_same_page():
+    """Two «فصل» headings on one page are two chapters (the page-range
+    split drops the second one)."""
+    import app.exam_questions as eq
+    result = {"filename": "book.docx", "pages": [
+        {"page": 1, "blocks": [
+            {"type": "heading", "text": "کتاب نمونه"},
+            {"type": "heading", "text": "فصل ۱: بهداشت فردی"},
+            {"type": "text", "text": "بهداشت یعنی نظافت بدن."},
+            {"type": "heading", "text": "فصل ۲: پوست"},
+            {"type": "text", "text": "پوست سه لایه دارد."},
+        ]}]}
+    spans = eq._chapter_spans(result)
+    assert [s["title"] for s in spans] == ["فصل ۱: بهداشت فردی", "فصل ۲: پوست"]
+    assert spans[0]["segments"][0][1].startswith("بهداشت")
+    assert spans[1]["segments"][0][1].startswith("پوست")
+
+
+def test_build_generate_from_book_spans(monkeypatch):
+    """The book path: per-chapter generation from the book's own text,
+    with a stubbed AI batch (no real Gemini call)."""
+    import app.exam_questions as eq
+
+    def fake_complete(provider, system, user, temperature=0.2, timeout=120.0):
+        import json as _json
+        return _json.dumps([{
+            "q_type": "MCQ", "difficulty": "EASY",
+            "question_text": "بهداشت فردی یعنی چه؟",
+            "options": ["نظافت بدن", "خواب زیاد", "غذای چرب", "هیچ‌کدام"],
+            "correct_option": "1", "explanation": "بهداشت فردی یعنی نظافت بدن.",
+            "needs_image": False, "image_prompt": ""}], ensure_ascii=False)
+
+    monkeypatch.setattr(eq, "complete", fake_complete)
+    result = {"filename": "book.docx", "pages": [
+        {"page": 1, "blocks": [
+            {"type": "heading", "text": "فصل ۱: بهداشت فردی"},
+            {"type": "text", "text": "بهداشت فردی یعنی رعایت نظافت بدن، شست‌وشوی منظم دست‌ها و تغذیهٔ سالم. " * 20},
+            {"type": "heading", "text": "فصل ۲: پوست"},
+            {"type": "text", "text": "پوست از سه لایه تشکیل شده است: اپیدرم، درم و هیپودرم. " * 20},
+        ]}]}
+    out = build_exam_questions(result, {"mode": "generate", "grade": "—",
+                                        "subject": "ناخن", "count": 2},
+                               provider=object())
+    assert out["counts"]["accepted"] == 2
+    assert {q["chapter"] for q in out["questions"]} == {"فصل ۱: بهداشت فردی", "فصل ۲: پوست"}
+    assert all(validate_miniapp_question(q) is None for q in out["questions"])
+
+
 def test_chunk_with_pages_tracks_source_page():
     pages = [{"page": 1, "blocks": [{"type": "text", "text": "الف " * 500}]},
              {"page": 2, "blocks": [{"type": "text", "text": "ب " * 500}]},

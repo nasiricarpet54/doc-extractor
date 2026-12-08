@@ -49,7 +49,7 @@ from pathlib import Path
 
 from .ai_generate import parse_json_response
 from .ai_provider import AIProviderError, Provider, complete
-from .concepts import split_chapters
+from .concepts import _is_chapter_heading, split_chapters
 
 logger = logging.getLogger(__name__)
 
@@ -466,6 +466,40 @@ _ANGLES = [
 ]
 
 
+def _chapter_spans(result: dict) -> list[dict]:
+    """Cut the book at its «فصل ...» headings, in block order.
+
+    Returns [{title, start_page, segments: [(page, text)]}]. Unlike the
+    page-range split in ``split_chapters`` (built for the interactive
+    book, where two chapters never share a page), this keeps chapters
+    that start on the same page — a short book or a Word file can hold
+    several chapters on one page. Empty when the book has no «فصل»
+    headings at all (then the caller falls back to ``split_chapters``).
+    """
+    spans: list[dict] = []
+    cur: dict | None = None
+    for page in result.get("pages", []) or []:
+        for block in page.get("blocks", []) or []:
+            text = block.get("text") or ""
+            if block.get("type") == "heading" and text.strip() \
+                    and _is_chapter_heading(text):
+                cur = {"title": text.strip(),
+                       "start_page": page.get("page"),
+                       "segments": []}
+                spans.append(cur)
+                continue
+            if cur is None:
+                continue
+            if block.get("type") in ("text", "heading") and text.strip():
+                cur["segments"].append((page.get("page"), text))
+            elif block.get("type") == "table":
+                rows = block.get("rows") or []
+                cur["segments"].append(
+                    (page.get("page"),
+                     "\n".join(" | ".join(r) for r in rows)))
+    return [s for s in spans if s["segments"]]
+
+
 def _chunk_with_pages(pages: list[dict], size: int = CHUNK_SIZE,
                       overlap: int = CHUNK_OVERLAP) -> list[dict]:
     """Split page texts into ~size-char chunks with overlap.
@@ -723,27 +757,51 @@ def build_exam_questions(result: dict, spec: dict,
             else:
                 questions.append(q)
     else:
-        chapters = split_chapters(result)
-        if chapter_filter:
-            norm = chapter_filter.strip()
-            picked = [c for c in chapters if norm in (c.get("title") or "")]
-            if picked:
-                chapters = picked
-            else:
-                raise ExamQuestionsError(
-                    f"chapter '{chapter_filter}' not found in the book "
-                    f"(chapters: {', '.join(c.get('title') or '' for c in chapters) or 'none'})")
-        if not chapters:
-            chapters = [{"index": 1, "title": chapter,
-                         "start_page": pages[0].get("page", 1),
-                         "end_page": pages[-1].get("page", 1)}]
-        # Round-robin over chapters so every lesson gets questions.
+        # Chapters first by block-level «فصل» spans (same-page chapters
+        # included); fall back to the page-range split for books whose
+        # chapters come from the table of contents instead.
         all_chunks: list[tuple[str, list[dict]]] = []
-        for ch in chapters:
-            chunks = _chunk_with_pages(
-                [p for p in pages if ch["start_page"] <= p.get("page", 0) <= ch["end_page"]])
-            if chunks:
-                all_chunks.append((ch.get("title") or chapter, chunks))
+        spans = _chapter_spans(result)
+        if spans:
+            if chapter_filter:
+                norm = chapter_filter.strip()
+                picked = [s for s in spans if norm in (s.get("title") or "")]
+                if picked:
+                    spans = picked
+                else:
+                    raise ExamQuestionsError(
+                        f"chapter '{chapter_filter}' not found in the book "
+                        f"(chapters: {', '.join(s.get('title') or '' for s in spans) or 'none'})")
+            for sp in spans:
+                by_page: dict[int, list[str]] = {}
+                for pg, text in sp["segments"]:
+                    by_page.setdefault(pg, []).append(text)
+                pages_for_chunk = [
+                    {"page": pg, "blocks": [{"type": "text", "text": "\n".join(ts)}]}
+                    for pg, ts in sorted(by_page.items())]
+                chunks = _chunk_with_pages(pages_for_chunk)
+                if chunks:
+                    all_chunks.append((sp.get("title") or chapter, chunks))
+        else:
+            chapters = split_chapters(result)
+            if chapter_filter:
+                norm = chapter_filter.strip()
+                picked = [c for c in chapters if norm in (c.get("title") or "")]
+                if picked:
+                    chapters = picked
+                else:
+                    raise ExamQuestionsError(
+                        f"chapter '{chapter_filter}' not found in the book "
+                        f"(chapters: {', '.join(c.get('title') or '' for c in chapters) or 'none'})")
+            if not chapters:
+                chapters = [{"index": 1, "title": chapter,
+                             "start_page": pages[0].get("page", 1),
+                             "end_page": pages[-1].get("page", 1)}]
+            for ch in chapters:
+                chunks = _chunk_with_pages(
+                    [p for p in pages if ch["start_page"] <= p.get("page", 0) <= ch["end_page"]])
+                if chunks:
+                    all_chunks.append((ch.get("title") or chapter, chunks))
         if not all_chunks:
             raise ExamQuestionsError("no readable chapter text found in the book")
         per_chapter = max(1, count // len(all_chunks))
