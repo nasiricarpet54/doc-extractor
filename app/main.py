@@ -325,6 +325,16 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                 logger.exception("chapter split failed for job %s", job_id)
                 chapters = []
             result["chapters"] = chapters
+            # Search index always (deterministic, no AI): the Mini App
+            # reader search reads it from the job result. Never fails
+            # the extraction — a book with no text yields an empty index.
+            try:
+                from app.search_index import build_search_index
+
+                result["search"] = build_search_index(result)
+            except Exception:  # noqa: BLE001
+                logger.exception("search index failed for job %s", job_id)
+                result["search"] = {"pages": [], "index": {}}
             # --- interactive layer (best effort: any failure here only
             # drops the interactive extras, never the extraction) ---
             concepts = None
@@ -1014,6 +1024,26 @@ async def job_status(job_id: str):
             "interactive": job.get("interactive", True),
             "ai": job.get("ai"),
             "translation": job.get("translation")}
+
+
+@app.get("/api/jobs/{job_id}/concepts")
+async def job_concepts(job_id: str):
+    """The Mini App keyword payload for a converted book: concepts.json
+    (term, page, explanation, example, related, chapter) produced by
+    the interactive layer — one AI call per chapter, grounded in the
+    chapter text, the term verbatim in the text. 404 when the job
+    never ran with interactive=true or produced no concepts; 409
+    while the job is still running."""
+    p = _job_dir(job_id) / "concepts.json"
+    if not p.exists():
+        job = _get_job(job_id)
+        if not job:
+            raise HTTPException(404, "کاری با این شناسه یافت نشد.")
+        if job["status"] in ("queued", "processing"):
+            raise HTTPException(409, "concepts are not ready yet")
+        raise HTTPException(
+            404, "این کار مفهومی نساخت (شاید بدون لایهٔ تعاملی تبدیل شده است).")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
 @app.get("/api/jobs/{job_id}/inbook-questions")
