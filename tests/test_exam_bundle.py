@@ -27,7 +27,9 @@ from app.exam_bundle import (
     _digit_candidates,
     assign_start_pages,
     build_exam_bundle,
+    chapter_kind_token,
     find_body_anchors,
+    parse_toc_chapters,
     parse_toc_lessons,
     split_into_chapters,
 )
@@ -101,6 +103,51 @@ def _fake_job_dir(tmp_path: Path, result: dict) -> Path:
 # --------------------------------------------------------------------------
 # unit: TOC parsing
 # --------------------------------------------------------------------------
+
+def test_chapter_kind_token_kinds_and_ordinals():
+    assert chapter_kind_token("فصل اول: بهداشت") == (
+        "فصل", "اول", "اول", "بهداشت")
+    assert chapter_kind_token("درس ۳") == ("درس", "3", "۳", "")
+    assert chapter_kind_token("بخش دوم") == ("بخش", "دوم", "دوم", "")
+    assert chapter_kind_token("فصل‌های کتاب") is None
+    assert chapter_kind_token("درس‌هایی از زندگی") is None
+    assert chapter_kind_token("فصل") is None
+
+
+def test_parse_toc_chapters_finds_fasl_lines():
+    result = {"pages": [
+        _page(1, [_tb("فهرست مطالب", "heading"),
+                  _tb("فصل اول: بهداشت فردی ..... ۵"),
+                  _tb("فصل دوم: پوست ..... ۱۲")]),
+        _page(2, [_tb("بهداشت فردی", "heading")]),
+    ]}
+    chapters, toc_pages = parse_toc_chapters(result)
+    assert len(chapters) == 2
+    assert chapters[0]["kind"] == "فصل" and chapters[0]["token"] == "اول"
+    assert chapters[0]["title"] == "بهداشت فردی"
+    assert chapters[0]["digit_str"] == "۵"
+    assert chapters[1]["digit_str"] == "۱۲"
+    assert toc_pages == {1}
+    # a درس line is not a chapter line (and a page with no chapter
+    # lines is not recorded as a TOC page)
+    assert parse_toc_chapters({"pages": [
+        _page(1, [_tb("فهرست", "heading"),
+                  _tb("درس اول: همسایه ما ..... ۵")]),
+    ]}) == ([], set())
+
+
+def test_parse_toc_lessons_fehrest_mataleb_title():
+    """«فهرست مطالب» (not just «فهرست») opens the contents list."""
+    result = {"pages": [
+        _page(1, [_tb("فهرست مطالب", "heading"),
+                  _tb("درس اول: همسایه ما ..... ۵"),
+                  _tb("درس دوم: شهر من ..... ۱۲")]),
+        _page(2, [_tb("همسایه ما", "heading")]),
+    ]}
+    lessons, toc_pages = parse_toc_lessons(result)
+    assert len(lessons) == 2
+    assert toc_pages == {1}
+
 
 def test_toc_parsing_finds_three_lessons_with_fasl():
     lessons, toc_pages = parse_toc_lessons(_synthetic_result())

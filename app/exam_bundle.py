@@ -177,6 +177,52 @@ def _fasl_token(text: str) -> tuple[str, str, str] | None:
     return key, token, title
 
 
+_CHAPTER_HEAD_RE = re.compile(r"^(فصل|درس|بخش)\s+(\S+)(?:\s+(.*))?$")
+
+
+def chapter_kind_token(text: str) -> tuple[str, str, str, str] | None:
+    """Parse a «فصل/درس/بخش X» heading (normalized text).
+
+    Returns (kind, key, token, title) with the same token rules as
+    _fasl_token (latin digits or a Persian ordinal word), or None when
+    the text is not such a heading — e.g. «فصل‌های کتاب» or
+    «درس‌هایی از زندگی». The Mini App TOC detector and the Word
+    paginator share this one rule so a heading counts the same way
+    everywhere.
+    """
+    m = _CHAPTER_HEAD_RE.match(_norm(text))
+    if not m:
+        return None
+    kind, token, title = m.group(1), m.group(2), (m.group(3) or "").strip()
+    lat = _latin_digits(token)
+    if lat:
+        key = lat
+    elif _norm_ordinal(token) in _ORDINAL_SET:
+        key = _norm_ordinal(token)
+    else:
+        return None
+    return kind, key, token, title
+
+
+_TOC_TITLES = {"فهرست", "فهرست مطالب", "فهرست کتاب"}
+
+
+def _is_toc_title(text: str) -> bool:
+    """A contents-page title: exactly «فهرست», «فهرست مطالب» or
+    «فهرست کتاب» (any block type — Word books often set it as plain
+    text, not a heading)."""
+    return _norm(text) in _TOC_TITLES
+
+
+def _find_toc_start(pages: list[dict]) -> int | None:
+    """First page holding a contents-page title, or None."""
+    for page in pages:
+        for block in page.get("blocks", []):
+            if _is_toc_title(block.get("text", "")):
+                return page["page"]
+    return None
+
+
 def _parse_toc_line(line: str) -> dict | None:
     """One TOC line: «درس اوّل: همسایه‌ی ما ..... ۱۲» (the page number may
     sit before or after the dot leaders). Returns ordinal/title/digits."""
@@ -199,6 +245,63 @@ def _parse_toc_line(line: str) -> dict | None:
             "digit_str": last.group(0)}
 
 
+def _parse_toc_chapter_line(line: str) -> dict | None:
+    """One TOC chapter line: «فصل اول: بهداشت فردی ..... ۱۲» (or a
+    «بخش ...» line). The chapter itself is the entry — unlike a درس
+    line, a bare «فصل ۱ ..... ۵» with no title still counts, its
+    display title being «فصل ۱» itself."""
+    m = re.match(r"\s*(فصل|بخش)\s+([^\s:：]+)\s*[:：]?\s*(.+?)\s*$", line)
+    if not m:
+        return None
+    kind, token_raw, rest = m.group(1), m.group(2), m.group(3)
+    is_ordinal = _norm_ordinal(token_raw) in _ORDINAL_SET
+    is_number = bool(_latin_digits(token_raw))
+    if not (is_ordinal or is_number):
+        return None
+    runs = list(re.finditer(r"[۰-۹٠-٩0-9]+", rest))
+    if not runs:
+        return None
+    last = runs[-1]
+    title = re.sub(r"[.…\s]+$", "", rest[:last.start()]).strip()
+    return {"kind": kind, "token": token_raw, "title": title,
+            "digit_str": last.group(0)}
+
+
+def parse_toc_chapters(result: dict) -> tuple[list[dict], set[int]]:
+    """Parse the book's «فهرست» for chapter lines («فصل/بخش X: title
+    ..... N»).
+
+    Returns (chapters, toc_pages). Each chapter: kind, token, title,
+    digit_str, toc_page. Only lines whose token is a number or a
+    Persian ordinal word count — «فصل‌های کتاب» does not.
+    """
+    pages = result.get("pages", [])
+    toc_start = _find_toc_start(pages)
+    if toc_start is None:
+        return [], set()
+    chapters: list[dict] = []
+    toc_pages: set[int] = set()
+    for page in pages:
+        if page["page"] < toc_start:
+            continue
+        found_any = False
+        for block in page.get("blocks", []):
+            text = block.get("text", "")
+            if not text:
+                continue
+            for line in text.split("\n"):
+                entry = _parse_toc_chapter_line(line)
+                if entry:
+                    entry["toc_page"] = page["page"]
+                    chapters.append(entry)
+                    found_any = True
+        if found_any:
+            toc_pages.add(page["page"])
+        elif page["page"] > toc_start:
+            break  # the contents list ended
+    return chapters, toc_pages
+
+
 def parse_toc_lessons(result: dict) -> tuple[list[dict], set[int]]:
     """Parse the book's «فهرست» into ordered lessons.
 
@@ -206,15 +309,7 @@ def parse_toc_lessons(result: dict) -> tuple[list[dict], set[int]]:
     enclosing «فصل ...» heading, or ""), digit_str, toc_page.
     """
     pages = result.get("pages", [])
-    toc_start = None
-    for page in pages:
-        for block in page.get("blocks", []):
-            if (block.get("type") == "heading"
-                    and _norm(block.get("text", "")) == "فهرست"):
-                toc_start = page["page"]
-                break
-        if toc_start is not None:
-            break
+    toc_start = _find_toc_start(pages)
     if toc_start is None:
         return [], set()
     lessons: list[dict] = []

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 
-from app.exam_bundle import strip_diacritics
+from app.exam_bundle import chapter_kind_token, strip_diacritics
 
 __all__ = [
     "MAX_CHAPTERS",
@@ -40,14 +40,17 @@ def normalize_term(text: str) -> str:
     return s
 
 
+_TOC_TITLES = {"فهرست", "فهرست مطالب", "فهرست کتاب"}
+
+
 def _toc_pages(result: dict) -> set[int]:
     """Pages holding the book's «فهرست» (their فصل lines are the contents
-    list, not chapter starts)."""
+    list, not chapter starts). The title may be a heading or plain
+    text — Word books often set it as text."""
     pages = set()
     for page in result.get("pages", []):
         for block in page.get("blocks", []):
-            if (block.get("type") == "heading"
-                    and normalize_term(block.get("text", "")) == "فهرست"):
+            if normalize_term(block.get("text", "")) in _TOC_TITLES:
                 pages.add(page["page"])
     return pages
 
@@ -55,6 +58,35 @@ def _toc_pages(result: dict) -> set[int]:
 def _is_chapter_heading(text: str) -> bool:
     head = normalize_term(text)
     return head.startswith("فصل") and len(head) > 5
+
+
+_NUMBERED_HEAD_RE = re.compile(
+    r"^\s*([۰-۹٠-٩0-9]+)\s*[.\)\-–—]\s*(.+?)\s*$")
+
+
+def _chapter_start(text: str, level: int | None) -> tuple[str, str, str] | None:
+    """A chapter-start heading: (kind, key, title).
+
+    Kinds are «فصل», «درس», «بخش» (number or Persian ordinal word);
+    a numbered level-1 heading («۱. آشنایی ...») is the last resort.
+    Returns None when the text is not a chapter start — e.g.
+    «فصل‌های کتاب» or «درس‌هایی از زندگی».
+    """
+    parsed = chapter_kind_token(text)
+    if parsed:
+        kind, key, _token, _title = parsed
+        return kind, key, (text or "").strip()
+    if level is not None and level != 1:
+        return None
+    raw = strip_diacritics(text or "").replace("\u200c", " ")
+    m = _NUMBERED_HEAD_RE.match(raw)
+    if not m:
+        return None
+    num = _printed_page(m.group(1))
+    title = m.group(2).strip()
+    if num is None or num < 1 or len(title) < 2:
+        return None
+    return "شماره", str(num), (text or "").strip()
 
 
 def _printed_page(digit_str: str) -> int | None:
@@ -103,7 +135,8 @@ def _chapters_from_toc(result: dict) -> list[dict]:
                        "title": fasl or "مقدمه",
                        "start_page": starts[i],
                        "end_page": total_pages,
-                       "printed_page": _printed_page(lesson.get("digit_str", ""))}
+                       "printed_page": _printed_page(lesson.get("digit_str", "")),
+                       "source": "toc-lessons"}
             chapters.append(current)
         elif not current["title"] or current["title"] == "مقدمه":
             if fasl:
@@ -111,48 +144,151 @@ def _chapters_from_toc(result: dict) -> list[dict]:
     return chapters
 
 
-def _chapters_from_body(result: dict, toc_pages: set[int]) -> list[dict]:
-    """Fallback: «فصل ...» headings found in the body (TOC pages and
-    same-title repeats skipped)."""
+def _chapters_from_toc_chapter_lines(result: dict) -> list[dict]:
+    """Chapters from the book's contents list when it lists chapters
+    («فصل/بخش X: title ..... N») instead of lessons.
+
+    Start pages come from the printed numbers plus body anchors (the
+    exam bundle's proven offset machinery). The path is only trusted
+    when body anchors confirm at least half the lines — without
+    anchors the printed numbers are guesswork against the reader's
+    logical pages, so it yields nothing rather than a wrong TOC."""
+    from app.exam_bundle import (
+        assign_start_pages,
+        find_body_anchors,
+        parse_toc_chapters,
+    )
+
     pages = result.get("pages", [])
-    last = max(p["page"] for p in pages)
-    starts: list[tuple[int, str]] = []
-    seen_titles: set[str] = set()
-    for page in pages:
-        if page["page"] in toc_pages:
-            continue
-        for block in page.get("blocks", []):
-            if block.get("type") != "heading":
-                continue
-            text = block.get("text", "")
-            if not text or not _is_chapter_heading(text):
-                continue
-            norm = normalize_term(text)
-            if norm in seen_titles:
-                continue
-            if starts and starts[-1][0] == page["page"]:
-                continue
-            seen_titles.add(norm)
-            starts.append((page["page"], text.strip()))
+    total_pages = max(p["page"] for p in pages)
+    lines, toc_pages = parse_toc_chapters(result)
+    if len(lines) < 2:
+        return []
+    pseudo = []
+    for line in lines:
+        title = (line.get("title") or "").strip()
+        pseudo.append({
+            "title": title or f"{line['kind']} {line['token']}",
+            "digit_str": line.get("digit_str", ""),
+        })
+    anchors = find_body_anchors(result, pseudo, toc_pages)
+    if len(anchors) < (len(lines) + 1) // 2:
+        return []
+    try:
+        starts, _offset = assign_start_pages(pseudo, anchors, total_pages)
+    except Exception:  # noqa: BLE001 - unassignable printed numbers
+        return []
+    chapters: list[dict] = []
+    for i, line in enumerate(lines):
+        title = (line.get("title") or "").strip()
+        display = f"{line['kind']} {line['token']}"
+        if title:
+            display += f": {title}"
+        chapters.append({"index": len(chapters) + 1, "title": display,
+                         "start_page": starts[i],
+                         "end_page": (starts[i + 1] - 1
+                                      if i + 1 < len(starts) else total_pages),
+                         "printed_page": _printed_page(line.get("digit_str", "")),
+                         "source": "toc-chapters"})
+    return chapters
+
+
+def _starts_to_chapters(starts: list, last: int, source: str) -> list[dict]:
     chapters = []
-    for i, (start, title) in enumerate(starts[:MAX_CHAPTERS]):
+    for i, (start, _kind, _key, title) in enumerate(starts[:MAX_CHAPTERS]):
         end = (starts[i + 1][0] - 1 if i + 1 < len(starts) else last)
         if end < start:
             continue
         chapters.append({"index": len(chapters) + 1, "title": title,
                          "start_page": start, "end_page": end,
-                         "printed_page": None})
+                         "printed_page": None, "source": source})
     return chapters
+
+
+def _sequential_numbered(starts: list) -> list:
+    """Keep a strictly increasing numbered sequence starting at 1
+    («۱. ...» «۲. ...» ...); a gap or a start above 1 breaks it, so a
+    stray numbered list can never become a TOC."""
+    kept = []
+    expect = 1
+    for entry in starts:
+        try:
+            num = int(entry[2])
+        except (TypeError, ValueError):
+            continue
+        if num != expect:
+            continue
+        kept.append(entry)
+        expect += 1
+    return kept
+
+
+def _chapters_from_body(result: dict, toc_pages: set[int]) -> list[dict]:
+    """Fallback: chapter headings found in the body (TOC pages and
+    same-title repeats skipped).
+
+    Kind priority: «فصل» first; when the book has no فصل headings,
+    «درس», then «بخش», then numbered level-1 headings («۱. ...»).
+    A kind only counts with at least 2 headings — a single heading is
+    kept only when no other kind has any (the old single-chapter
+    behaviour for concept generation). Bold short text lines that read
+    like a chapter heading also count (Word files that never used a
+    Heading style)."""
+    pages = result.get("pages", [])
+    last = max(p["page"] for p in pages)
+    by_kind: dict[str, list] = {"فصل": [], "درس": [], "بخش": [], "شماره": []}
+    seen: dict[str, set] = {k: set() for k in by_kind}
+    for page in pages:
+        if page["page"] in toc_pages:
+            continue
+        for block in page.get("blocks", []):
+            kind_type = block.get("type")
+            text = block.get("text", "")
+            if not text:
+                continue
+            parsed = None
+            if kind_type == "heading":
+                parsed = _chapter_start(text, block.get("level"))
+            elif kind_type == "text" and (block.get("style") or {}).get("bold"):
+                # safety net: a bold short line that reads like a
+                # chapter heading (Word files without Heading styles)
+                if len(text.split()) <= 12:
+                    parsed = _chapter_start(text, None)
+            if not parsed:
+                continue
+            kind, key, title = parsed
+            norm = normalize_term(text)
+            if norm in seen[kind]:
+                continue
+            if by_kind[kind] and by_kind[kind][-1][0] == page["page"]:
+                continue
+            seen[kind].add(norm)
+            by_kind[kind].append((page["page"], kind, key, title))
+    for kind in ("فصل", "درس", "بخش", "شماره"):
+        starts = by_kind[kind]
+        if kind == "شماره":
+            starts = _sequential_numbered(starts)
+        if len(starts) >= 2:
+            return _starts_to_chapters(starts, last, source=f"body-{kind}")
+    for kind in ("فصل", "درس", "بخش", "شماره"):
+        starts = by_kind[kind]
+        if kind == "شماره":
+            starts = _sequential_numbered(starts)
+        if starts:
+            return _starts_to_chapters(starts, last, source=f"body-{kind}")
+    return []
 
 
 def split_chapters(result: dict) -> list[dict]:
     """Split an extraction into chapters.
 
-    Each chapter: {index, title, start_page, end_page}. Chapters come
-    from the contents list (lessons grouped by فصل); when the book has
-    no usable contents list, from «فصل ...» body headings; without any,
-    the whole book is one chapter. At most MAX_CHAPTERS (the rest stay
-    without concepts)."""
+    Each chapter: {index, title, start_page, end_page, printed_page,
+    source}. Chapters come from the contents list (lessons grouped by
+    فصل, or chapter lines when the contents list names chapters); when
+    the book has no usable contents list, from chapter headings in the
+    body («فصل», then «درس», then «بخش», then numbered headings); without
+    any, the whole book is one chapter. At most MAX_CHAPTERS (the rest
+    stay without concepts)."""
     pages = result.get("pages", [])
     if not pages:
         return []
@@ -164,6 +300,12 @@ def split_chapters(result: dict) -> list[dict]:
         chapters = []
     if chapters:
         return chapters
+    try:
+        chapters = _chapters_from_toc_chapter_lines(result)
+    except Exception:  # noqa: BLE001 - same TOC machinery
+        chapters = []
+    if chapters:
+        return chapters
     toc = _toc_pages(result)
     chapters = _chapters_from_body(result, toc)
     if chapters:
@@ -171,7 +313,7 @@ def split_chapters(result: dict) -> list[dict]:
     return [{"index": 1,
              "title": (result.get("filename") or "کتاب").strip(),
              "start_page": first, "end_page": last,
-             "printed_page": None}]
+             "printed_page": None, "source": "single"}]
 
 
 def chapter_text(result: dict, chapter: dict) -> str:

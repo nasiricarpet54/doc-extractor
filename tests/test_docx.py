@@ -50,3 +50,47 @@ def test_docx_cmyk_images(tmp_path):
     out = _convert_for_docx(src, tmp_path, "img_cmyk")
     assert out is not None and out.exists()
     assert Image.open(out).mode == "RGB"
+
+
+def test_docx_bold_normal_fasl_lines_are_headings(tmp_path):
+    """Word books that never used a Heading style: bold, larger فصل
+    lines are still headings — chapters split and pages break there."""
+    from docx.shared import Pt
+
+    from app.concepts import split_chapters
+
+    doc = Document()
+    doc.add_paragraph("فناوری مراقبت ناخن", style="Title")
+    for title in ("فصل اول: بهداشت فردی", "فصل دوم: پوست"):
+        p = doc.add_paragraph(style="Normal")
+        r = p.add_run(title)
+        r.bold = True
+        r.font.size = Pt(16)
+        doc.add_paragraph("متن آموزشی درباره مراقبت و اصلاح ناخن. " * 12)
+    src = tmp_path / "book.docx"
+    doc.save(str(src))
+    result = extract_file(src, tmp_path)
+    assert len(result["pages"]) == 2
+    assert result["pages"][1]["blocks"][0]["text"] == "فصل دوم: پوست"
+    chapters = split_chapters(result)
+    assert [c["title"] for c in chapters] == [
+        "فصل اول: بهداشت فردی", "فصل دوم: پوست"]
+
+
+def test_docx_dars_and_numbered_headings_split(tmp_path):
+    """درس and numbered Heading 1 lines split chapters and pages."""
+    from app.concepts import split_chapters
+
+    for titles in (["درس اول: آشنایی", "درس دوم: بهداشت"],
+                   ["۱. آشنایی با ناخن", "۲. بهداشت و ایمنی"]):
+        doc = Document()
+        doc.add_paragraph("کتاب", style="Title")
+        for title in titles:
+            doc.add_heading(title, level=1)
+            doc.add_paragraph("متن آموزشی. " * 30)
+        src = tmp_path / "book.docx"
+        doc.save(str(src))
+        result = extract_file(src, tmp_path)
+        assert len(result["pages"]) == 2
+        chapters = split_chapters(result)
+        assert [c["title"] for c in chapters] == titles

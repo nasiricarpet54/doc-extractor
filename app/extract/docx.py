@@ -70,13 +70,109 @@ def _iter_body(doc: DocxDocument):
             yield Table(child, doc)
 
 
+def _fa_digits_to_latin(text: str) -> str:
+    out = []
+    for ch in text or "":
+        if ch in "۰۱۲۳۴۵۶۷۸۹":
+            out.append(str("۰۱۲۳۴۵۶۷۸۹".index(ch)))
+        elif ch in "٠١٢٣٤٥٦٧٨٩":
+            out.append(str("٠١٢٣٤٥٦٧٨٩".index(ch)))
+        elif ch.isdigit():
+            out.append(ch)
+    return "".join(out)
+
+
 def _heading_level(style_name: str) -> int | None:
     m = re.match(r"Heading\s*(\d+)", style_name or "", re.IGNORECASE)
     if m:
         return max(1, min(6, int(m.group(1))))
     if (style_name or "").lower() in ("title",):
         return 1
+    # Persian style names («عنوان ۱», «سرفصل», «تیتر ۲» ...)
+    m = re.match(r"^(عنوان|سرفصل|تیتر|سربرگ)\s*([۰-۹٠-٩0-9]+)?\s*$",
+                 (style_name or "").strip())
+    if m:
+        if m.group(2):
+            try:
+                return max(1, min(6, int(_fa_digits_to_latin(m.group(2)))))
+            except ValueError:
+                return 1
+        return 1
     return None
+
+
+def _looks_like_chapter(text: str) -> bool:
+    """«فصل/درس/بخش X» with a valid token, or a numbered heading —
+    the lines that must open a new reader page."""
+    from app.exam_bundle import chapter_kind_token
+    if chapter_kind_token(text):
+        return True
+    return bool(re.match(r"^[۰-۹٠-٩0-9]+\s*[.\)\-–—]\s*\S+",
+                         (text or "").strip()))
+
+
+def _body_font_size(doc: DocxDocument) -> float | None:
+    """The modal run font size of ordinary body paragraphs — the
+    baseline visual headings are measured against. Only long,
+    non-bold paragraphs count: short bold lines are the very
+    headings being measured, and counting them would raise the
+    baseline to the heading size."""
+    from collections import Counter
+    sizes: Counter = Counter()
+    for p in doc.paragraphs:
+        text = p.text.strip()
+        if not text or len(text.split()) <= 12:
+            continue
+        if _heading_level((p.style.name if p.style else "") or "") is not None:
+            continue
+        try:
+            if p.style is not None and p.style.font.bold:
+                continue
+        except Exception:
+            pass
+        for r in p.runs:
+            if r.bold:
+                continue
+            if r.font.size is not None and r.text.strip():
+                sizes[round(r.font.size.pt, 1)] += 1
+    if not sizes:
+        return None
+    return sizes.most_common(1)[0][0]
+
+
+def _visual_heading_level(p: Paragraph, text: str,
+                          body_size: float | None) -> int | None:
+    """A paragraph Word never styled as a heading that still looks
+    like one: bold, short, no trailing sentence punctuation, and
+    clearly larger than the body text. Chapter-like lines are level 1
+    (the reader breaks the page there, and the TOC detector sees
+    them); other visual headings are level 2. Returns None when it
+    is ordinary body text."""
+    if len(text.split()) > 12 or len(text) > 80:
+        return None
+    if text.rstrip().endswith((".", "。", ":", "؛", "؟", "!", "…")):
+        return None
+    runs = [r for r in p.runs if r.text.strip()]
+    if not runs:
+        return None
+    total = sum(len(r.text) for r in runs)
+    try:
+        style_bold = bool(p.style.font.bold) if p.style is not None else False
+    except Exception:
+        style_bold = False
+    bold = total if style_bold else sum(len(r.text) for r in runs if r.bold)
+    if total <= 0 or bold < 0.5 * total:
+        return None
+    sizes = [r.font.size.pt for r in runs if r.font.size is not None]
+    if not sizes:
+        return None
+    size = max(sizes)
+    if body_size is not None:
+        if size < body_size + 2:
+            return None
+    elif size < 14:
+        return None
+    return 1 if _looks_like_chapter(text) else 2
 
 
 def _para_page_break_before(p: Paragraph) -> bool:
@@ -127,6 +223,8 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
     total_words = 0
     total_tables = 0
     img_idx = 0
+    # Visual headings are measured against the body font size.
+    body_size = _body_font_size(doc)
     # An empty paragraph holding only a page break still breaks the page:
     # remember it for the next real block.
     pending_break = False
@@ -141,6 +239,10 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
             # image anchored in this paragraph?
             has_img = any(n.tag.endswith("}blip") for n in el._p.iter())
             level = _heading_level(el.style.name if el.style else "")
+            if level is None:
+                # Word never styled it as a heading, but it looks like
+                # one (bold, short, clearly larger than the body).
+                level = _visual_heading_level(el, text, body_size)
             if level:
                 blk: dict = {"type": "heading", "level": level, "text": text,
                              "lang": detect_lang(text),

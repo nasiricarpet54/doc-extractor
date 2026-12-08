@@ -91,6 +91,28 @@ def _make_docx(path: Path, with_break: bool = False) -> None:
     doc.save(str(path))
 
 
+def test_paginate_dars_and_numbered_chapter_starts():
+    """درس and numbered level-1 headings open a new reader page too,
+    not only فصل headings."""
+    blocks = [_heading("کتاب نمونه", level=1),
+              _heading("درس اول: آشنایی"),
+              _text("متن درس یک " * 20),
+              _heading("درس دوم: بهداشت"),
+              _text("متن درس دو " * 20)]
+    pages = paginate_blocks(blocks)
+    assert len(pages) == 2
+    assert pages[1]["blocks"][0].get("text") == "درس دوم: بهداشت"
+
+    blocks = [_heading("کتاب نمونه", level=1),
+              _heading("۱. آشنایی با ناخن"),
+              _text("متن " * 20),
+              _heading("۲. بهداشت"),
+              _text("متن " * 20)]
+    pages = paginate_blocks(blocks)
+    assert len(pages) == 2
+    assert pages[1]["blocks"][0].get("text") == "۲. بهداشت"
+
+
 def test_extract_docx_sample_two_pages(tmp_path):
     """The Mini App sample book: 2 reader pages, 2 chapters."""
     src = tmp_path / "sample-book.docx"

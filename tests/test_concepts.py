@@ -138,6 +138,150 @@ def test_candidates_short_headings_and_bold():
     assert cands.count("نقشه") == 1
 
 
+def test_split_chapters_bold_text_fasl_headings():
+    """Word books that never used a Heading style: bold short فصل
+    lines still split the book (the docx promotion's safety net)."""
+    bold = {"style": {"bold": True}}
+    result = _result([
+        (1, [_block("heading", "کتاب نمونه"),
+             _block("text", "فصل اول: بهداشت فردی", **bold),
+             _block("text", "متن فصل اول")]),
+        (2, [_block("text", "فصل دوم: پوست", **bold),
+             _block("text", "متن فصل دوم")]),
+    ])
+    chapters = split_chapters(result)
+    assert [c["title"] for c in chapters] == [
+        "فصل اول: بهداشت فردی", "فصل دوم: پوست"]
+    assert [c["start_page"] for c in chapters] == [1, 2]
+    assert chapters[0]["source"] == "body-فصل"
+
+
+def test_split_chapters_dars_and_bakhsh_fallback():
+    """A book organized by lessons/sections instead of فصل: درس (then
+    بخش) headings are the chapters."""
+    result = _result([
+        (1, [_block("heading", "درس اول: آشنایی با ناخن"),
+             _block("text", "متن")]),
+        (2, [_block("heading", "درس دوم: بهداشت"),
+             _block("text", "متن")]),
+    ])
+    chapters = split_chapters(result)
+    assert [c["title"] for c in chapters] == [
+        "درس اول: آشنایی با ناخن", "درس دوم: بهداشت"]
+    assert chapters[0]["source"] == "body-درس"
+
+    result = _result([
+        (1, [_block("heading", "بخش اول: مبانی"),
+             _block("text", "متن")]),
+        (2, [_block("heading", "بخش دوم: کاربرد"),
+             _block("text", "متن")]),
+    ])
+    chapters = split_chapters(result)
+    assert [c["title"] for c in chapters] == ["بخش اول: مبانی", "بخش دوم: کاربرد"]
+    assert chapters[0]["source"] == "body-بخش"
+
+
+def test_split_chapters_numbered_headings_need_sequence():
+    result = _result([
+        (1, [_block("heading", "۱. آشنایی با ناخن"),
+             _block("text", "متن")]),
+        (2, [_block("heading", "۲. بهداشت و ایمنی"),
+             _block("text", "متن")]),
+    ])
+    chapters = split_chapters(result)
+    assert [c["title"] for c in chapters] == [
+        "۱. آشنایی با ناخن", "۲. بهداشت و ایمنی"]
+    assert chapters[0]["source"] == "body-شماره"
+
+    # a gap breaks the sequence: no numbered chapters, one unit
+    result = _result([
+        (1, [_block("heading", "۱. آشنایی با ناخن")]),
+        (2, [_block("heading", "۳. بهداشت")]),
+    ])
+    assert len(split_chapters(result)) == 1
+
+
+def test_split_chapters_fasl_wins_over_dars():
+    result = _result([
+        (1, [_block("heading", "فصل اول: مبانی"),
+             _block("heading", "درس اول: آشنایی"),
+             _block("text", "متن")]),
+        (2, [_block("heading", "فصل دوم: کاربرد"),
+             _block("heading", "درس دوم: بهداشت"),
+             _block("text", "متن")]),
+    ])
+    chapters = split_chapters(result)
+    assert [c["title"] for c in chapters] == ["فصل اول: مبانی", "فصل دوم: کاربرد"]
+
+
+def test_split_chapters_toc_chapter_lines_with_anchors():
+    """TOC lists chapters («فصل X: title ..... N»); body headings are
+    plain titles. Anchors confirm the printed numbers."""
+    result = _result([
+        (1, [_block("heading", "فهرست"),
+             _block("text", "فصل اول: بهداشت فردی ..... ۲"),
+             _block("text", "فصل دوم: پوست ..... ۳")]),
+        (2, [_block("heading", "بهداشت فردی"),
+             _block("text", "متن")]),
+        (3, [_block("heading", "پوست"),
+             _block("text", "متن")]),
+    ])
+    chapters = split_chapters(result)
+    assert [c["title"] for c in chapters] == [
+        "فصل اول: بهداشت فردی", "فصل دوم: پوست"]
+    assert [c["start_page"] for c in chapters] == [2, 3]
+    assert [c["printed_page"] for c in chapters] == [2, 3]
+    assert chapters[0]["source"] == "toc-chapters"
+
+
+def test_split_chapters_toc_chapter_lines_without_anchors_is_nothing():
+    """TOC chapter lines with no matching body headings yield no TOC
+    rather than a wrong one."""
+    result = _result([
+        (1, [_block("heading", "فهرست"),
+             _block("text", "فصل اول: بهداشت فردی ..... ۲"),
+             _block("text", "فصل دوم: پوست ..... ۳")]),
+        (2, [_block("heading", "آشنایی با ابزار"),
+             _block("text", "متن")]),
+        (3, [_block("heading", "ایمنی در کار"),
+             _block("text", "متن")]),
+    ])
+    chapters = split_chapters(result)
+    assert len(chapters) == 1  # single-unit fallback, no invented TOC
+    assert chapters[0]["source"] == "single"
+
+
+def test_split_chapters_fehrest_mataleb_text_page_skipped():
+    """A «فهرست مطالب» page set as plain text is still a TOC page:
+    its فصل lines are the contents list, not chapter starts."""
+    result = _result([
+        (1, [_block("text", "فهرست مطالب"),
+             _block("heading", "فصل اول: بهداشت فردی"),
+             _block("heading", "فصل دوم: پوست")]),
+        (2, [_block("heading", "فصل اول: بهداشت فردی"),
+             _block("text", "متن")]),
+        (3, [_block("heading", "فصل دوم: پوست"),
+             _block("text", "متن")]),
+    ])
+    chapters = split_chapters(result)
+    assert [c["start_page"] for c in chapters] == [2, 3]
+
+
+MINIAPP_SAMPLE_BOOK = Path(
+    "/home/hatch/workspace/miniapp-phase0/test-files/sample-book.docx")
+
+
+@pytest.mark.skipif(not MINIAPP_SAMPLE_BOOK.exists(),
+                    reason="miniapp sample book missing")
+def test_split_chapters_miniapp_sample_book_two_chapters(tmp_path):
+    """The Mini App sample book still yields its 2 chapters."""
+    from app.extract import extract_file
+    result = extract_file(MINIAPP_SAMPLE_BOOK, tmp_path)
+    chapters = split_chapters(result)
+    assert len(chapters) == 2
+    assert [c["start_page"] for c in chapters] == [1, 2]
+
+
 @pytest.mark.skipif(not QC_RESULT.exists(), reason="QC fixture missing")
 def test_g04_real_book_six_chapters():
     result = json.loads(QC_RESULT.read_text(encoding="utf-8"))

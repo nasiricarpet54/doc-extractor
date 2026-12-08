@@ -10,9 +10,11 @@ Split rules, in order:
   (a) an explicit Word page break (``w:br type="page"`` or
       ``w:pageBreakBefore``) — the extractor marks the block with
       ``page_break_before=True``;
-  (b) a chapter boundary — a level-1 «فصل ...» heading starts a new
-      page, unless the current page holds nothing but the book title
-      (so «title + فصل ۱» stay together on page 1);
+  (b) a chapter boundary — a level-1 chapter heading («فصل/درس/بخش X»
+      with a number or Persian ordinal, or a numbered heading
+      «۱. ...») starts a new page, unless the current page holds
+      nothing but the book title (so «title + فصل ۱» stay together on
+      page 1);
   (c) a character budget of ~2800 chars per page (the same scale as the
       QuestionGenerator chunks in ``app.exam_questions``) — when the
       next block would push the page over budget and the page already
@@ -26,21 +28,30 @@ from __future__ import annotations
 
 import re
 
+from app.exam_bundle import chapter_kind_token
+
 PAGE_CHAR_BUDGET = 2800
 
-_FASL_RE = re.compile(r"^\s*فصل\s+\S+")
+_NUMBERED_START_RE = re.compile(r"^\s*[۰-۹٠-٩0-9]+\s*[.\)\-–—]\s*\S+")
 
 
 def _is_chapter_start(block: dict) -> bool:
-    """A level-1 «فصل ...» heading (level missing counts as level 1 —
-    plain-text extractors do not always set one)."""
+    """A level-1 chapter heading (level missing counts as level 1 —
+    plain-text extractors do not always set one): «فصل/درس/بخش X»
+    with a number or Persian ordinal, or a numbered heading
+    («۱. ...»). The same rule as the TOC detector in
+    ``app.concepts`` so a heading counts the same way everywhere."""
     if block.get("type") != "heading":
         return False
     level = block.get("level")
     if level is not None and level != 1:
         return False
     text = (block.get("text") or "").strip()
-    return bool(text) and bool(_FASL_RE.match(text)) and len(text) > 5
+    if not text or len(text) <= 5:
+        return False
+    if chapter_kind_token(text):
+        return True
+    return bool(_NUMBERED_START_RE.match(text))
 
 
 def _block_chars(block: dict) -> int:
