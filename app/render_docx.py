@@ -184,6 +184,19 @@ def _add_text_block(doc, b: dict) -> None:
                         multiline="\n" in text)
 
 
+def _add_code_block(doc, b: dict) -> None:
+    """A code block: one paragraph per line, monospace font, LTR,
+    kept verbatim (indentation is content)."""
+    for line in (b.get("text", "") or "").split("\n"):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        p.paragraph_format.left_indent = Inches(0.15)
+        run = p.add_run(line if line else " ")
+        run.font.name = "Consolas"
+        run.font.size = Pt(10)
+
+
 def _add_table(doc, b: dict) -> None:
     rows = b.get("rows") or []
     if not rows or not rows[0]:
@@ -293,6 +306,8 @@ def write_document_docx(result: dict, job_dir: Path) -> Path:
                                     level=int(b.get("level") or 1))
             elif t == "text":
                 _add_text_block(doc, b)
+            elif t == "code":
+                _add_code_block(doc, b)
             elif t == "table":
                 _add_table(doc, b)
             elif t == "image":

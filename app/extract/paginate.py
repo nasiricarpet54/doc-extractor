@@ -56,7 +56,7 @@ def _is_chapter_start(block: dict) -> bool:
 
 def _block_chars(block: dict) -> int:
     kind = block.get("type")
-    if kind in ("heading", "text"):
+    if kind in ("heading", "text", "code"):
         return len(block.get("text") or "")
     if kind == "table":
         return sum(len(c or "") for row in block.get("rows") or []
@@ -66,9 +66,9 @@ def _block_chars(block: dict) -> int:
 
 def _page_has_content(blocks: list[dict]) -> bool:
     """Real content (not just the book title): text, a table, an image,
-    or an earlier chapter heading."""
+    a code listing, or an earlier chapter heading."""
     for b in blocks:
-        if b.get("type") in ("text", "table", "image"):
+        if b.get("type") in ("text", "table", "image", "code"):
             return True
         if _is_chapter_start(b):
             return True

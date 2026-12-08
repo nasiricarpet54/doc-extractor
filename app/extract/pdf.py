@@ -52,7 +52,7 @@ import pymupdf
 
 from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
                      detect_lang, fix_align_for_lang, fix_align_side_only,
-                     is_brand_text, is_garbage_ocr_line,
+                     is_brand_text, is_garbage_ocr_line, is_mono_font,
                      is_logo_like_image, is_low_quality_ocr_line,
                      make_style, normalize_digits, normalize_math_operators,
                      normalize_persian_text, normalize_text,
@@ -303,7 +303,8 @@ def _median(values: list[float]) -> float:
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
 
 
-def _rebuild_visual_line(chars: list[tuple[float, float, str, float, float]]) -> str:
+def _rebuild_visual_line(chars: list[tuple[float, float, str, float, float]],
+                         preserve_spaces: bool = False) -> str:
     """Rebuild one line's logical text from its chars in content order.
 
     Sorts left-to-right (visual order), inverting RTL lines back to
@@ -410,6 +411,13 @@ def _rebuild_visual_line(chars: list[tuple[float, float, str, float, float]]) ->
     visual = "".join(merged)
     n_fa = len(ARABIC_LETTER.findall(visual))
     n_lat = len(re.findall(r"[A-Za-z]", visual))
+    if preserve_spaces:
+        # A code line: RAW text. Indentation and inner spacing are
+        # content (clean_text would collapse them), and no operator or
+        # digit rewriting may run — '*' between numbers is code, not '×'.
+        if n_fa > n_lat:
+            return visual_line_to_logical(visual)
+        return visual
     if n_fa > n_lat:
         text = visual_line_to_logical(visual)
     else:
@@ -470,7 +478,7 @@ def _merge_math_rows(lines: list[dict],
     out: list[dict] = []
     for pos in range(len(idx)):
         i = idx[pos]
-        if used[i] or in_table[i]:
+        if used[i] or in_table[i] or lines[i].get("mono"):
             if not used[i]:
                 out.append(lines[i])
                 used[i] = True
@@ -483,7 +491,7 @@ def _merge_math_rows(lines: list[dict],
         j = pos + 1
         while j < len(idx):
             k = idx[j]
-            if used[k] or in_table[k]:
+            if used[k] or in_table[k] or lines[k].get("mono"):
                 j += 1
                 continue
             ky = (lines[k]["bbox"][1] + lines[k]["bbox"][3]) / 2
@@ -580,9 +588,10 @@ def _merge_fractions(lines: list[dict],
             continue
         used[i] = True
         merged = lines[i]
-        if not in_table[i] and _is_math_like(lines[i]["text"]):
+        if not in_table[i] and not lines[i].get("mono") and \
+                _is_math_like(lines[i]["text"]):
             for j in order[pos + 1:]:
-                if used[j] or in_table[j]:
+                if used[j] or in_table[j] or lines[j].get("mono"):
                     continue
                 a, b = lines[i], lines[j]
                 ax = (a["bbox"][0] + a["bbox"][2]) / 2
@@ -821,15 +830,24 @@ def _lines_of_page(page: pymupdf.Page,
                 color = span.get("color")
                 if isinstance(color, int):
                     line_colors.append(color)
+                span_mono = is_mono_font(span.get("font"))
                 for ch in span.get("chars", []):
                     c = ch.get("c", "")
                     if c:
                         raw_chars.append({"x0": ch["bbox"][0], "x1": ch["bbox"][2],
                                           "y0": ch["bbox"][1], "y1": ch["bbox"][3],
-                                          "c": c, "size": size, "span": si})
+                                          "c": c, "size": size, "span": si,
+                                          "mono": span_mono})
             # double-struck text (the same glyph drawn twice at the same
             # place) would rebuild as doubled letters — drop the copy
             raw_chars = _dedupe_double_struck(raw_chars)
+            # A line is code when (nearly) all its letters come from a
+            # monospace font — a whole listing line, not an inline
+            # snippet inside a paragraph line.
+            _mono_n = sum(1 for rc in raw_chars
+                          if rc.get("mono") and rc["c"].strip())
+            _tot_n = sum(1 for rc in raw_chars if rc["c"].strip())
+            line_mono = _tot_n > 0 and _mono_n >= 0.7 * _tot_n
             chars = [(rc["x0"], rc["x1"], rc["c"], rc["size"], rc["y1"])
                      for rc in raw_chars]
             line_chars = [{"x0": rc["x0"], "x1": rc["x1"], "y0": rc["y0"],
@@ -850,7 +868,8 @@ def _lines_of_page(page: pymupdf.Page,
             for gchars, gline_chars in groups:
                 char_lines.append(gline_chars)
                 sizes.append(max(c[3] for c in gchars))
-                text = _rebuild_visual_line(gchars)
+                text = _rebuild_visual_line(gchars,
+                                            preserve_spaces=line_mono)
                 if not text:
                     continue
                 if is_brand_text(text):
@@ -860,6 +879,7 @@ def _lines_of_page(page: pymupdf.Page,
                 gsize = max(c[3] for c in gchars)
                 lines.append({"text": text, "size": gsize, "bold": line_bold,
                               "italic": line_italic, "color": color,
+                              "mono": line_mono,
                               "bbox": [gx0, y0, gx1, y1]})
     lines = _dedupe_duplicate_lines(lines)
     lines = _merge_math_rows(lines, table_bboxes)
@@ -962,6 +982,27 @@ def _group_lines(lines: list[dict], body_size: float,
     blocks: list[dict] = []
     lines = _sort_lines_reading_order(lines)
     for ln in lines:
+        if ln.get("mono"):
+            # A code listing: consecutive monospace lines merge into ONE
+            # code block — never a heading, never merged into a
+            # paragraph. A gap wider than ~1.6 line heights is a blank
+            # line inside the listing (the PDF has no glyph for it);
+            # a wider gap starts a new block.
+            if blocks and blocks[-1]["type"] == "code":
+                prev = blocks[-1]
+                gap = ln["bbox"][1] - prev["bbox"][3]
+                if gap < 2.2 * ln["size"]:
+                    if gap > 1.6 * ln["size"]:
+                        prev["_lines"].append({**ln, "text": ""})
+                    prev["_lines"].append(ln)
+                    prev["bbox"] = [min(prev["bbox"][0], ln["bbox"][0]),
+                                    min(prev["bbox"][1], ln["bbox"][1]),
+                                    max(prev["bbox"][2], ln["bbox"][2]),
+                                    max(prev["bbox"][3], ln["bbox"][3])]
+                    continue
+            blocks.append({"type": "code", "text": ln["text"],
+                           "bbox": ln["bbox"], "lang": "en", "_lines": [ln]})
+            continue
         if ln["size"] in level_of:
             blocks.append({"type": "heading", "level": level_of[ln["size"]],
                            "text": ln["text"], "bbox": ln["bbox"],
@@ -985,6 +1026,23 @@ def _group_lines(lines: list[dict], body_size: float,
 
     for b in blocks:
         blines = b.pop("_lines")
+        if b["type"] == "code":
+            # Indentation is geometry here: the PDF stores no leading
+            # space glyphs, so rebuild it from each line's x0 relative
+            # to the block's left edge (a monospace advance is
+            # ~0.6 × the font size).
+            min_x0 = min(ln["bbox"][0] for ln in blines)
+            med_size = _median([ln["size"] for ln in blines]) or 10.0
+            space_w = max(1.0, 0.6 * med_size)
+            out_lines = []
+            for ln in blines:
+                indent = int(round((ln["bbox"][0] - min_x0) / space_w))
+                out_lines.append(" " * max(0, indent) + ln["text"])
+            while out_lines and not out_lines[-1].strip():
+                out_lines.pop()
+            b["text"] = "\n".join(out_lines)
+            b["lang"] = "en"
+            continue
         # block language: from its letters, or the page's language when
         # the block has none (a lone number, a formula).
         b_text = "\n".join(ln["text"] for ln in blines)

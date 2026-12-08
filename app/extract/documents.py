@@ -18,7 +18,21 @@ from .common import (clean_text, count_words, detect_lang, make_style,
 from .paginate import paginate_blocks
 
 BLOCK_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre",
-              "blockquote", "table", "img", "figcaption"]
+              "blockquote", "table", "img", "figcaption", "code"]
+
+
+def _code_language(el: Tag) -> str | None:
+    """The listing's language from a ``language-xxx`` / ``lang-xxx``
+    class on the <pre>/<code> element (or its inner <code>)."""
+    nodes = [el, el.find("code")]
+    for node in nodes:
+        if node is None:
+            continue
+        for cls in node.get("class") or []:
+            m = re.match(r"(?:language|lang)-([A-Za-z0-9_+-]+)", cls)
+            if m:
+                return m.group(1).lower()
+    return None
 
 
 def _parse_style_attr(style: str) -> dict:
@@ -131,6 +145,9 @@ def _walk_soup(soup: BeautifulSoup, out_dir: Path, img_counter: list[int],
     for el in body.find_all(BLOCK_TAGS):
         if el.find_parent(["table", "li", "blockquote", "pre"]):
             continue
+        if el.name == "code" and el.find_parent(
+                ["p", "h1", "h2", "h3", "h4", "h5", "h6"]):
+            continue  # inline code inside a paragraph stays inline text
         if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
             text = clean_text(normalize_text(el.get_text(" ", strip=True)))
             if text:
@@ -169,7 +186,30 @@ def _walk_soup(soup: BeautifulSoup, out_dir: Path, img_counter: list[int],
                 if alt:
                     blk["alt"] = alt
                 blocks.append(blk)
-        else:  # p, li, pre, blockquote, figcaption
+        elif el.name == "pre":
+            # A code listing: RAW text (indentation is content), never
+            # whitespace-collapsed like a paragraph.
+            for br in el.find_all("br"):
+                br.replace_with("\n")
+            text = el.get_text().replace("\r", "").strip("\n")
+            if text.strip():
+                blk: dict = {"type": "code", "text": text, "lang": "en"}
+                lang = _code_language(el)
+                if lang:
+                    blk["language"] = lang
+                blocks.append(blk)
+                words += count_words(text)
+        elif el.name == "code":
+            # A standalone <code> block (not inline in a paragraph).
+            text = el.get_text().strip()
+            if text:
+                blk = {"type": "code", "text": text, "lang": "en"}
+                lang = _code_language(el)
+                if lang:
+                    blk["language"] = lang
+                blocks.append(blk)
+                words += count_words(text)
+        else:  # p, li, blockquote, figcaption
             text = clean_text(normalize_text(el.get_text(" ", strip=True)))
             if text:
                 prefix = "• " if el.name == "li" else ""
@@ -264,6 +304,11 @@ def extract_html(path: Path, out_dir: Path, progress_cb=None) -> dict:
 
 def extract_text(path: Path, out_dir: Path, progress_cb=None) -> dict:
     raw = normalize_text(path.read_text(encoding="utf-8", errors="replace"))
+    # Fenced code keeps the file's RAW lines: normalization must not
+    # touch code text (indentation is content). Line counts match the
+    # normalized lines exactly (normalization never adds/removes \n).
+    raw_lines = path.read_text(encoding="utf-8",
+                               errors="replace").splitlines()
     blocks: list[dict] = []
     words = 0
     tables = 0
@@ -284,6 +329,28 @@ def extract_text(path: Path, out_dir: Path, progress_cb=None) -> dict:
 
     while i < len(lines):
         line = lines[i]
+        if line.strip().startswith("```"):
+            # Fenced code block (MD and TXT alike): RAW lines, so
+            # indentation survives; the info string names the language.
+            flush()
+            info = line.strip()[3:].strip()
+            lang = info.split()[0].lower() if info else None
+            j = i + 1
+            code_lines: list[str] = []
+            while j < len(lines) and not lines[j].strip().startswith("```"):
+                code_lines.append(raw_lines[j])
+                j += 1
+            while code_lines and not code_lines[-1].strip():
+                code_lines.pop()
+            if code_lines:
+                blk: dict = {"type": "code",
+                             "text": "\n".join(code_lines), "lang": "en"}
+                if lang:
+                    blk["language"] = lang
+                blocks.append(blk)
+                words += count_words("\n".join(code_lines))
+            i = j + 1  # skip the closing fence (or EOF)
+            continue
         if is_md:
             m = re.match(r"^(#{1,6})\s+(.*)", line)
             if m:

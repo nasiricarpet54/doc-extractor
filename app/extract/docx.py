@@ -16,8 +16,8 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-from .common import (clean_text, count_words, detect_lang, make_style,
-                     normalize_text)
+from .common import (clean_text, count_words, detect_lang, is_mono_font,
+                     make_style, normalize_text)
 from .paginate import paginate_blocks
 
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
@@ -175,6 +175,45 @@ def _visual_heading_level(p: Paragraph, text: str,
     return 1 if _looks_like_chapter(text) else 2
 
 
+def _is_code_paragraph(p: Paragraph) -> bool:
+    """A Word code-listing line: a 'Code'/'Preformatted' paragraph
+    style, or (nearly) all its run text in a monospace font.
+
+    The style name is matched on whole words ('Code', 'Code Block',
+    'HTML Code') — a style called 'Barcode' must NOT match. Runs
+    without an explicit font inherit the paragraph style's font.
+    """
+    try:
+        style_name = (p.style.name if p.style else "") or ""
+    except Exception:
+        style_name = ""
+    words = re.split(r"[\s\-_]+", style_name.strip().lower())
+    if any(w == "code" or w.startswith("code") for w in words):
+        return True
+    if "preformatted" in style_name.lower() or \
+            style_name.strip().lower() == "pre":
+        return True
+    try:
+        style_font = p.style.font.name if p.style is not None else None
+    except Exception:
+        style_font = None
+    mono = total = 0
+    for r in p.runs:
+        t = r.text or ""
+        if not t.strip():
+            continue
+        try:
+            fname = r.font.name
+        except Exception:
+            fname = None
+        if not fname:
+            fname = style_font
+        total += len(t)
+        if is_mono_font(fname):
+            mono += len(t)
+    return total > 0 and mono >= 0.7 * total
+
+
 def _para_page_break_before(p: Paragraph) -> bool:
     """Explicit Word page break: ``w:br type="page"`` inside the
     paragraph, or ``w:pageBreakBefore`` on its properties. A cached
@@ -228,16 +267,48 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
     # An empty paragraph holding only a page break still breaks the page:
     # remember it for the next real block.
     pending_break = False
+    # Consecutive code paragraphs merge into ONE code block (a Word
+    # listing is one paragraph per line); the text is RAW, so
+    # indentation survives. Words still count: the same paragraphs
+    # used to be plain text blocks, so stats do not change.
+    code_lines: list[str] = []
+    code_break = False
+
+    def flush_code():
+        nonlocal total_words, code_lines, code_break
+        if not code_lines:
+            return
+        while code_lines and not code_lines[-1].strip():
+            code_lines.pop()
+        if code_lines:
+            text = "\n".join(code_lines)
+            blk: dict = {"type": "code", "text": text, "lang": "en"}
+            if code_break:
+                blk["page_break_before"] = True
+            blocks.append(blk)
+            total_words += count_words(text)
+        code_lines = []
+        code_break = False
+
     for el in _iter_body(doc):
         if isinstance(el, Paragraph):
             has_break = _para_page_break_before(el)
+            # image anchored in this paragraph?
+            has_img = any(n.tag.endswith("}blip") for n in el._p.iter())
+            if _is_code_paragraph(el) and not has_img:
+                if (has_break or pending_break) and code_lines:
+                    flush_code()
+                if has_break or pending_break:
+                    code_break = True
+                pending_break = False
+                code_lines.append((el.text or "").replace("\r", ""))
+                continue
+            flush_code()
             text = clean_text(normalize_text(el.text))
             if not text:
                 if has_break:
                     pending_break = True
                 continue
-            # image anchored in this paragraph?
-            has_img = any(n.tag.endswith("}blip") for n in el._p.iter())
             level = _heading_level(el.style.name if el.style else "")
             if level is None:
                 # Word never styled it as a heading, but it looks like
@@ -260,6 +331,7 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
                 im = images[img_idx - 1]
                 blocks.append({"type": "image", "image_id": im["id"]})
         elif isinstance(el, Table):
+            flush_code()
             total_tables += 1
             rows = []
             for row in el.rows:
@@ -268,6 +340,7 @@ def extract_docx(path: Path, out_dir: Path, progress_cb=None) -> dict:
             if rows:
                 blocks.append({"type": "table", "rows": rows})
                 total_words += sum(count_words(c) for r in rows for c in r)
+    flush_code()
     if progress_cb:
         progress_cb(1, 1)
     # Logical pagination (Phase 2.1): explicit breaks, chapter

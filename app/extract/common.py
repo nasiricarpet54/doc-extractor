@@ -8,8 +8,10 @@ Output JSON schema (v1):
   "stats": {"pages": int, "words": int, "images": int, "tables": int}
 }
 Block:
-  {"type": "text"|"heading"|"table"|"image", "page": int,
-   "text": str,                 # text / heading
+  {"type": "text"|"heading"|"table"|"image"|"code", "page": int,
+   "text": str,                 # text / heading / code (code text is RAW:
+                                 # indentation preserved, no normalization)
+   "language": str,            # code only, when known ("python", ...)
    "level": int,                # heading only
    "rows": [[str, ...]],        # table only
    "image_id": str,             # image only
@@ -324,6 +326,31 @@ def paragraph_align(line_aligns: list[str]) -> str:
         counts[a] = counts.get(a, 0) + 1
     best = max(counts, key=lambda a: (counts[a], -line_aligns.index(a)))
     return best
+
+
+# ---------------------------------------------------------------- code blocks
+# A code listing is a distinct block type: its text is RAW (indentation
+# preserved, no whitespace collapsing, no digit/math normalization), so
+# the reader can offer it for copying while normal text stays protected.
+
+MONO_FONT_TOKENS = (
+    "mono", "courier", "consolas", "menlo", "monaco", "cmtt",
+    "typewriter", "lucida console", "source code", "fira code",
+    "cascadia", "inconsolata", "anonymous pro", "hack",
+)
+
+
+def is_mono_font(name: str | None) -> bool:
+    """True when a font name is a monospace/code font.
+
+    Matches on the family name (case-insensitive substrings): any name
+    containing 'mono', plus the well-known code families (Courier,
+    Consolas, Menlo, Monaco, CMTT, ...). A bare 'code' in the name is
+    NOT enough — a symbol font such as 'Code2000' is not a code font."""
+    if not name:
+        return False
+    n = name.strip().lower()
+    return any(tok in n for tok in MONO_FONT_TOKENS)
 
 
 # ---------------------------------------------------------------- digits

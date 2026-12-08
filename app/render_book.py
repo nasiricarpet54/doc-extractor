@@ -153,6 +153,18 @@ def _block_html(b: dict, page_no: int, img_by_id: dict,
         text = marked if isinstance(marked, str) \
             else _esc(b.get("text", "")).replace("\n", "<br>")
         return f"<p{attr}>{text}</p>"
+    if t == "code":
+        # A code listing: LTR, monospace, raw text (indentation kept).
+        # Styles are inline, not in the shared stylesheet, so the plain
+        # book.html golden output stays byte-identical for books with
+        # no code blocks.
+        return (f"<pre class=\"code\" dir=\"ltr\" style=\"direction:ltr;"
+                f"text-align:left;background:#f3ecdc;"
+                f"border:1px solid #c6a15b;border-left:4px solid #c6a15b;"
+                f"border-radius:10px;padding:12px 14px;overflow-x:auto;"
+                f"font-family:Consolas,'Liberation Mono',Menlo,Courier,monospace;"
+                f"font-size:14px;line-height:1.6;white-space:pre;\">"
+                f"<code>{_esc(b.get('text', ''))}</code></pre>")
     if t == "table":
         rows = b.get("rows") or []
         if not rows:
