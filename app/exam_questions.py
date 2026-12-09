@@ -6,14 +6,21 @@ Two input paths, one output shape (the Mini App ``questions`` rows):
   image: parse the numbered questions + 4 options deterministically, take
   the correct answer ONLY from an answer key (embedded «پاسخنامه» section
   or a separately supplied key file/text), and generate the explanatory
-  answer with AI when the source has none. A row without a correct answer
-  or without an explanation is REJECTED, never inserted.
+  answer with AI when the source has none — but only as a best effort:
+  extracting printed questions is deterministic parsing and does NOT
+  need AI. When every provider fails (or none is configured) the rows
+  are still accepted with an empty explanation and the job finishes
+  ``done`` (``counts.without_explanation`` says how many). A row
+  without a correct answer is REJECTED, never inserted.
 * ``generate`` — from the book's own extracted text: chunk the text
   (~2800 chars, 300 overlap, per chapter) and ask Gemini for 8 MCQs per
   batch, following the Apps Script QuestionGenerator v5 rules: only from
   the given text, return [] for an unrelated chunk, text-only questions
   (no AI images), every question with correct option + explanation,
-  difficulty mix 40% easy / 40% medium / 20% hard (TVTO spec).
+  difficulty mix 40% easy / 40% medium / 20% hard (TVTO spec). AI is
+  the point of generation, so explanations stay strictly required
+  there: an all-provider failure raises the Persian all-fail reason
+  and the job fails.
 
 Grounding rules (user standing rules, non-negotiable):
 * questions come ONLY from the source text — never invented facts;
@@ -32,7 +39,14 @@ Output shape (``exam-questions.json``)::
        question_text, option_a, option_b, option_c, option_d,
        correct_option, explanation, image_url, source_page}],
      "rejected": [{"number": ..., "error": ...}],
-     "counts": {"parsed": N, "accepted": M, "rejected": K}}
+     "counts": {"parsed": N, "accepted": M, "rejected": K,
+                "without_explanation": W}}
+
+``without_explanation`` counts accepted rows whose ``explanation`` is
+empty — only ``mode == "extract"`` can produce those (best-effort AI);
+``mode == "generate"`` always reports 0. The Mini App Worker picks its
+import validation from ``mode``: extract rows may carry an empty
+explanation, generate rows may not.
 
 ``image_url`` carries the Doc Extractor image path (``images/<name>``)
 when a question is tied to a real book image; the Mini App copies that
@@ -113,12 +127,18 @@ def _norm_option_letter(raw: str) -> str | None:
     return _OPTION_LETTERS.get(_clean(raw).replace(" ", "").upper())
 
 
-def validate_miniapp_question(q: dict) -> str | None:
+def validate_miniapp_question(q: dict,
+                              require_explanation: bool = True) -> str | None:
     """Mirror of the Mini App's validateQuestionRow + explanation rule.
 
     Returns an error string, or None when the row is insertable. Every
-    question must have a correct answer AND an explanation; a row missing
-    either is rejected, never inserted.
+    question must have a correct answer; an explanation is required by
+    default (``mode == "generate"`` and the in-book path). Pass
+    ``require_explanation=False`` for ``mode == "extract"`` rows:
+    extracting printed questions is deterministic parsing, the
+    explanation is best-effort AI, and a row without one is still
+    insertable (the Mini App picks this validation from the payload's
+    ``mode``).
     """
     if not q or not isinstance(q, dict):
         return "row is not an object"
@@ -130,7 +150,8 @@ def validate_miniapp_question(q: dict) -> str | None:
         return "difficulty must be easy, medium or hard"
     if q.get("correct_option") not in ("A", "B", "C", "D"):
         return "correct_option must be A, B, C or D"
-    if not q.get("explanation") or not str(q["explanation"]).strip():
+    if require_explanation and (not q.get("explanation")
+                                or not str(q["explanation"]).strip()):
         return "explanation is required"
     opts = [q["option_a"].strip(), q["option_b"].strip(),
             q["option_c"].strip(), q["option_d"].strip()]
@@ -626,9 +647,12 @@ def _explain_batch(provider: Provider | list[Provider] | None,
     """One AI call for up to 8 explanations, grounded in the questions.
 
     Returns {question_number: explanation}. Empty when AI is unavailable
-    or the reply is unusable — those rows are rejected, never guessed.
-    When every provider in a list fails, the all-fail reason is raised
-    instead (the job must fail with the Persian reason).
+    or the reply is unusable. When every provider in a list fails, the
+    all-fail reason is raised instead — the caller decides what that
+    means: ``mode == "generate"`` (via _generate_from_chunks) and the
+    in-book path treat it as fatal, while the ``mode == "extract"``
+    caller catches it and accepts the rows with an empty explanation
+    (explanations are best-effort there, never a reason to fail).
     """
     if provider is None or not rows:
         return {}
@@ -741,6 +765,25 @@ def _generate_from_chunks(provider: Provider | list[Provider] | None,
     return questions, rejected
 
 
+def _classify_or_fallback(mode: str,
+                          provider: Provider | list[Provider] | None,
+                          text: str, grade: str, subject: str,
+                          chapter: str) -> tuple[str, str, str]:
+    """Classify via :func:`_classify`, except in extract mode a dead-AI
+    failure must not fail the job: fall back to the supplied values
+    (the Mini App always sends grade/subject/chapter; AI classification
+    is only a convenience there, parsing needs no AI). Generate mode
+    keeps the strict behavior — the all-fail reason propagates."""
+    try:
+        return _classify(provider, text, grade, subject, chapter)
+    except ExamQuestionsError:
+        if mode == "extract":
+            logger.warning("extract: classify AI failed; using supplied "
+                           "grade/subject/chapter")
+            return grade, subject, chapter
+        raise
+
+
 # --------------------------------------------------------------------------
 # orchestrator
 # --------------------------------------------------------------------------
@@ -752,10 +795,14 @@ def build_exam_questions(result: dict, spec: dict,
     ``spec``: {mode, grade, subject, chapter, chapter_filter, count,
     key_text, key (parsed map)}. ``provider`` is one Provider, a list
     of Providers (tried in order, see :func:`_call_ai`), or None.
-    Returns the exam-questions.json payload. Raises
+    Returns the exam-questions.json payload (``mode`` + ``counts``,
+    now including ``without_explanation``). Raises
     :class:`ExamQuestionsError` when the question step cannot run — in
-    particular when every provider in a list fails, the error carries
-    the Persian all-fail reason naming the providers tried.
+    ``mode == "generate"`` in particular when every provider in a list
+    fails, the error carries the Persian all-fail reason naming the
+    providers tried. In ``mode == "extract"`` a dead AI never raises:
+    classification falls back to the supplied grade/subject/chapter
+    and questions are accepted with an empty explanation.
     """
     mode = (spec.get("mode") or "generate").strip().lower()
     if mode not in ("generate", "extract"):
@@ -774,7 +821,8 @@ def build_exam_questions(result: dict, spec: dict,
     if not full_text.strip():
         raise ExamQuestionsError("no text found in the file to work with")
 
-    grade, subject, chapter = _classify(provider, full_text, grade, subject, chapter)
+    grade, subject, chapter = _classify_or_fallback(
+        mode, provider, full_text, grade, subject, chapter)
     if not grade or not subject:
         raise ExamQuestionsError(
             "grade and subject are required (pass them or let AI classify from a text with a clear grade/subject)")
@@ -783,26 +831,33 @@ def build_exam_questions(result: dict, spec: dict,
 
     questions: list[dict] = []
     rejected: list[dict] = []
+    without_explanation = 0
     if mode == "extract":
         key = dict(spec.get("key") or {})
         if spec.get("key_text"):
             key.update(parse_key_text(spec["key_text"]))
         rows, parse_rejected = parse_exam_text(result, key)
         rejected.extend(parse_rejected)
-        # Rows still missing a correct answer or an explanation cannot be
-        # inserted — the explanation comes from the source or from AI.
+        # Explanations are best-effort in extract mode: the questions
+        # are printed in the book, parsing them needs no AI. Try one
+        # AI batch when a provider list / default is available; when
+        # every provider fails (dead quota) or none is configured, do
+        # NOT fail the job and do NOT reject the rows — accept them
+        # with an empty explanation and count them below.
         need_expl = [r for r in rows if r["correct_option"] and not r.get("explanation")]
-        expl_map = _explain_batch(provider, need_expl) if need_expl else {}
+        try:
+            expl_map = _explain_batch(provider, need_expl) if need_expl else {}
+        except ExamQuestionsError as exc:
+            logger.warning(
+                "extract: explanation AI failed (%s); accepting "
+                "questions without explanations", exc)
+            expl_map = {}
         for row in rows:
             if not row["correct_option"]:
                 rejected.append({"number": row["number"],
                                  "error": "no answer key for this question"})
                 continue
             expl = (row.get("explanation") or "").strip() or expl_map.get(row["number"], "")
-            if not expl:
-                rejected.append({"number": row["number"],
-                                 "error": "no explanation (source has none and AI could not write one)"})
-                continue
             q = {
                 "grade": grade, "subject": subject, "chapter": chapter,
                 "difficulty": str(spec.get("difficulty") or "medium").strip().lower()
@@ -815,10 +870,12 @@ def build_exam_questions(result: dict, spec: dict,
                 "image_url": ("images/" + row["image_name"]) if row.get("image_name") else None,
                 "source_page": row["source_page"],
             }
-            err = validate_miniapp_question(q)
+            err = validate_miniapp_question(q, require_explanation=False)
             if err:
                 rejected.append({"number": row["number"], "error": err})
             else:
+                if not expl:
+                    without_explanation += 1
                 questions.append(q)
     else:
         # Chapters first by block-level «فصل» spans (same-page chapters
@@ -887,5 +944,6 @@ def build_exam_questions(result: dict, spec: dict,
         "rejected": rejected,
         "counts": {"parsed": len(questions) + len(rejected),
                    "accepted": len(questions[:count]),
-                   "rejected": len(rejected)},
+                   "rejected": len(rejected),
+                   "without_explanation": without_explanation},
     }

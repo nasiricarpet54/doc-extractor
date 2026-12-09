@@ -130,25 +130,86 @@ def test_validate_miniapp_question_requires_correct_and_explanation():
     assert validate_miniapp_question(no_correct)
     no_expl = dict(good, explanation="  ")
     assert validate_miniapp_question(no_expl)
+    # Extract mode: a row without an explanation is still insertable —
+    # the explanation is best-effort AI there, not a rejection reason.
+    assert validate_miniapp_question(no_expl, require_explanation=False) is None
+    # ... but a missing correct answer is still rejected in extract mode.
+    assert validate_miniapp_question(no_correct, require_explanation=False)
     dup_opts = dict(good, option_d="۱")
     assert validate_miniapp_question(dup_opts)
     bad_diff = dict(good, difficulty="very hard")
     assert validate_miniapp_question(bad_diff)
 
 
-def test_build_extract_requires_key_and_explanation():
+def test_build_extract_no_provider_accepts_without_explanation():
+    """Extract with NO AI provider: parsing is deterministic, so the
+    rows are accepted with an empty explanation and the job can finish
+    ``done`` — no AI call is needed for completion."""
     result = _result_from_text(SAMPLE)
-
-    class StubProvider:
-        id = "stub"
-
-    # No AI provider: rows with a key but no explanation are rejected.
     out = build_exam_questions(result, {"mode": "extract", "grade": "—",
                                         "subject": "ناخن", "chapter": "فصل ۱"},
                                provider=None)
-    assert out["counts"]["accepted"] == 0
-    assert out["counts"]["rejected"] == 2
-    assert "explanation" in out["rejected"][0]["error"]
+    assert out["mode"] == "extract"
+    assert out["counts"]["parsed"] == 2
+    assert out["counts"]["accepted"] == 2
+    assert out["counts"]["rejected"] == 0
+    assert out["counts"]["without_explanation"] == 2
+    assert out["rejected"] == []
+    assert all(q["explanation"] == "" for q in out["questions"])
+    assert all(validate_miniapp_question(q, require_explanation=False) is None
+               for q in out["questions"])
+    # ... but the strict (generate) validation still rejects them.
+    assert all(validate_miniapp_question(q) for q in out["questions"])
+
+
+def test_build_extract_all_providers_dead_accepts_without_explanation(monkeypatch):
+    """Extract with an all-failing provider list: the explanation
+    batch raises the all-fail reason, and the extract path must catch
+    it — the job still completes with the rows accepted."""
+    import app.exam_questions as eq
+    from app.ai_provider import AIProviderError
+
+    def fake_explain(provider, rows):
+        err = AIProviderError("سهمیهٔ همهٔ ارائه‌دهنده‌ها تمام شد: "
+                              "gemini: سهمیه تمام شده است")
+        err.all_failed = True
+        raise eq.ExamQuestionsError(str(err))
+
+    monkeypatch.setattr(eq, "_explain_batch", fake_explain)
+    out = build_exam_questions(
+        _result_from_text(SAMPLE),
+        {"mode": "extract", "grade": "—", "subject": "ناخن", "chapter": "فصل ۱"},
+        provider=object())
+    assert out["counts"]["accepted"] == 2
+    assert out["counts"]["rejected"] == 0
+    assert out["counts"]["without_explanation"] == 2
+
+
+def test_build_extract_dead_ai_classify_falls_back(monkeypatch):
+    """Extract where AI classification would be needed (chapter not
+    supplied) but every provider is dead: the job still completes —
+    classification falls back to the supplied values + «عمومی»."""
+    import app.exam_questions as eq
+    from app.ai_provider import AIProviderError, Provider
+
+    def fake_fallback(providers, system, user, temperature=0.2, timeout=120.0):
+        err = AIProviderError("سهمیهٔ همهٔ ارائه‌دهنده‌ها تمام شد: "
+                              "gemini: سهمیه تمام شده است")
+        err.all_failed = True
+        raise err
+
+    monkeypatch.setattr(eq, "complete_with_fallback", fake_fallback)
+    providers = [Provider(id="gemini", label="g", transport="gemini",
+                          base_url="https://x", api_key="sk-test-1",
+                          model="m")]
+    out = build_exam_questions(
+        _result_from_text(SAMPLE),
+        {"mode": "extract", "grade": "—", "subject": "ناخن"},
+        providers)
+    assert out["counts"]["accepted"] == 2
+    assert out["counts"]["without_explanation"] == 2
+    assert out["chapter"] == "عمومی"
+    assert "sk-test-1" not in json.dumps(out, ensure_ascii=False)
 
 
 def test_build_extract_with_stub_explanations():
@@ -324,6 +385,157 @@ def test_endpoint_extract_file(isolated_jobs, stub_ai):
                    for x in body["questions"])
 
 
+def test_endpoint_extract_no_providers_reaches_done(isolated_jobs):
+    """Extract with NO providers at all (no stub_ai fixture, no env
+    keys): the job still reaches ``done``, the payload carries
+    ``mode`` + ``counts`` with ``without_explanation``, and the job
+    summary carries the same counts for the Mini App Worker."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        r = client.post("/api/exam-questions",
+                        data={"mode": "extract", "grade": "—",
+                              "subject": "ناخن", "chapter": "فصل ۱",
+                              "key_text": "1-ب 2-د"},
+                        files={"file": ("exam.txt", SAMPLE.encode("utf-8"),
+                                        "text/plain")})
+        assert r.status_code == 200, r.text
+        job_id = r.json()["job_id"]
+        status = _wait_done(client, job_id)
+        assert status["status"] == "done"
+        summary = status.get("exam_questions") or {}
+        assert summary.get("status") == "done"
+        assert summary.get("mode") == "extract"
+        assert summary.get("without_explanation") == 2
+        assert (summary.get("counts") or {}).get("without_explanation") == 2
+        body = client.get(f"/api/jobs/{job_id}/exam-questions").json()
+        assert body["mode"] == "extract"
+        assert body["counts"] == {"parsed": 2, "accepted": 2,
+                                  "rejected": 0, "without_explanation": 2}
+        assert all(q["explanation"] == "" for q in body["questions"])
+        assert all(validate_miniapp_question(q, require_explanation=False)
+                   is None for q in body["questions"])
+
+
+def test_status_fast_while_exam_job_runs(tmp_path):
+    """SLOW_MSG check (measured, not assumed): while an exam job is
+    stuck in a slow AI step, GET /api/jobs/{id} must still answer
+    fast. The job runners are sync functions, so Starlette runs them
+    in the threadpool; the status endpoint is async and only reads the
+    job dict — a 6s wait inside the explanation call must not slow any
+    status poll past 2s.
+
+    NOTE: this cannot be measured through TestClient — Starlette
+    awaits background tasks before the POST response returns, so the
+    job is already ``done`` before the first poll. It runs against a
+    real uvicorn subprocess plus a stub AI server that sleeps 6s
+    before answering one chat-completions call."""
+    import http.server
+    import os
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time as _time
+
+    import httpx
+
+    class SlowHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            _time.sleep(6)
+            body = json.dumps({"choices": [{"message": {"content": json.dumps([
+                {"number": 1, "explanation": "توضیح یک"},
+                {"number": 2, "explanation": "توضیح دو"}],
+                ensure_ascii=False)}}]}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    def free_port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    stub_port = free_port()
+    stub = http.server.ThreadingHTTPServer(("127.0.0.1", stub_port),
+                                           SlowHandler)
+    threading.Thread(target=stub.serve_forever, daemon=True).start()
+    api_port = free_port()
+    jobs_dir = tmp_path / "live-jobs"
+    jobs_dir.mkdir()
+    env = dict(os.environ, DOC_EXTRACTOR_JOBS_DIR=str(jobs_dir))
+    root = Path(__file__).resolve().parent.parent
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app",
+         "--host", "127.0.0.1", "--port", str(api_port)],
+        cwd=str(root), env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{api_port}"
+        # trust_env=False: this VM's NO_PROXY holds "[::1]", which
+        # httpx 0.28.1 cannot parse as a URL pattern at Client()
+        # construction time. All traffic here is loopback anyway.
+        with httpx.Client(timeout=30, trust_env=False) as client:
+            deadline = _time.time() + 20
+            while _time.time() < deadline:
+                try:
+                    if client.get(f"{base}/api/jobs/nope").status_code == 404:
+                        break
+                except httpx.ConnectError:
+                    pass
+                _time.sleep(0.2)
+            else:
+                raise AssertionError("uvicorn did not start")
+            providers = json.dumps([{"id": "slow", "type": "custom",
+                                     "api_key": "sk-test-slow",
+                                     "base_url": f"http://127.0.0.1:{stub_port}",
+                                     "model": "m"}])
+            r = client.post(f"{base}/api/exam-questions",
+                            data={"mode": "extract", "grade": "—",
+                                  "subject": "ناخن", "chapter": "فصل ۱",
+                                  "key_text": "1-ب 2-د",
+                                  "ai_providers": providers},
+                            files={"file": ("exam.txt", SAMPLE.encode("utf-8"),
+                                            "text/plain")})
+            assert r.status_code == 200, r.text
+            job_id = r.json()["job_id"]
+            latencies: list[float] = []
+            saw_processing = False
+            deadline = _time.time() + 20
+            while _time.time() < deadline:
+                t0 = _time.monotonic()
+                s = client.get(f"{base}/api/jobs/{job_id}").json()
+                latencies.append(_time.monotonic() - t0)
+                if s["status"] == "processing":
+                    saw_processing = True
+                if s["status"] == "done":
+                    break
+                _time.sleep(0.2)
+            assert saw_processing, "job never observed in processing state"
+            assert latencies, "no status poll ran while the job was running"
+            assert max(latencies) < 2.0, \
+                f"status GET took {max(latencies):.2f}s while job ran"
+            body = client.get(f"{base}/api/jobs/{job_id}/exam-questions").json()
+            assert body["counts"]["accepted"] == 2
+            # the slow AI did eventually answer, so no row lacks one
+            assert body["counts"]["without_explanation"] == 0
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        stub.shutdown()
+
+
 def test_endpoint_source_job_id(isolated_jobs, stub_ai, tmp_path):
     """The book path: generate/extract from an already-extracted job."""
     from fastapi.testclient import TestClient
@@ -471,6 +683,23 @@ def test_build_generate_list_fallback_success(monkeypatch):
                                providers)
     assert out["counts"]["accepted"] == 1
     assert calls == [["gemini", "openrouter"]]
+
+
+def test_build_generate_no_provider_accepts_nothing():
+    """Generate mode stays strict: with no AI provider it accepts
+    nothing (no invented questions, no explanation-less rows) and
+    reports the failure as rejected — unlike extract, which completes
+    from deterministic parsing alone."""
+    out = build_exam_questions(_book_result(),
+                               {"mode": "generate", "grade": "—",
+                                "subject": "ناخن", "chapter": "فصل ۱",
+                                "count": 2},
+                               provider=None)
+    assert out["mode"] == "generate"
+    assert out["counts"]["accepted"] == 0
+    assert out["counts"]["without_explanation"] == 0
+    assert out["counts"]["rejected"] >= 1
+    assert out["questions"] == []
 
 
 def _wait_status(client, job_id, timeout=60):

@@ -538,6 +538,9 @@ def _run_exam_questions_step(job_id: str, result: dict, spec: dict,
             "status": "done", "mode": payload["mode"],
             "accepted": payload["counts"]["accepted"],
             "rejected": payload["counts"]["rejected"],
+            "without_explanation":
+                payload["counts"].get("without_explanation", 0),
+            "counts": payload["counts"],
             "errors": [r.get("error", "") for r in payload["rejected"]][:5]})
     except ExamQuestionsError as exc:
         _set(job_id, exam_questions={"status": "error", "error": str(exc)})
@@ -918,15 +921,26 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
     * ``mode=extract`` + a file (PDF/Word/text/image): parse the
       already-designed questions out of it; the correct answer comes
       ONLY from an answer key (``key_text`` or ``key_file``), and the
-      explanation from the source or from AI.
+      explanation from the source or from AI as a best effort — dead AI
+      (or no provider at all) never fails the job: the rows are
+      accepted with an empty explanation (``counts.without_explanation``)
+      and the job finishes ``done``. Rows without a correct answer are
+      rejected, never inserted.
+    * ``mode=generate`` + a file: AI is the point, so explanations stay
+      strictly required — an all-provider failure fails the job with
+      the Persian all-fail reason.
     * ``source_job_id`` (no file): generate/extract from an already
       extracted job — the book path: an uploaded book's extracted text
       is reused, per chapter (``chapter_filter``), with no re-extraction.
 
-    Every question carries grade, subject, chapter, difficulty, the
-    correct answer AND an explanation; rows missing either are rejected
-    (see ``exam-questions.json``), never inserted. Everything is born
-    PENDING_REVIEW in the Mini App — this endpoint never activates.
+    Every question carries grade, subject, chapter, difficulty and the
+    correct answer; generate-mode rows also carry an explanation, while
+    extract-mode rows may carry an empty one (see ``counts`` /
+    ``without_explanation`` and the payload's ``mode`` — the Mini App
+    picks its import validation from it). Rows missing a correct answer
+    are rejected (see ``exam-questions.json``), never inserted.
+    Everything is born PENDING_REVIEW in the Mini App — this endpoint
+    never activates.
     Returns ``{"job_id": ...}``; poll ``/api/jobs/{id}`` (the
     ``exam_questions`` summary) and fetch
     ``/api/jobs/{id}/exam-questions`` when done.

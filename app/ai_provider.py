@@ -34,11 +34,12 @@ only in memory for that job. The bot never asks for a key (it only
 picks among the server-configured providers).
 
 ``complete()`` is the single entry point: one chat call, JSON output,
-up to 2 retries on 429/503/5xx or network errors (1s, then 3s) — except
-a 429 that mentions "quota", which fails immediately (a per-day quota
-will not recover in 1-3s). Any failure raises :class:`AIProviderError`;
-callers treat that as "no AI for this chapter" and the extraction
-continues without it.
+up to 2 retries on 503/5xx or network errors (1s, then 3s). ANY 429
+(quota or rate-limit, whatever the message says) fails immediately
+with no retry — a dead quota will not recover in 1-3s, and retrying it
+across many calls wastes minutes. Any failure raises
+:class:`AIProviderError`; callers treat that as "no AI for this chapter"
+and the extraction continues without it.
 
 ``complete_with_fallback()`` tries a list of providers in order and
 fails over to the next one when a call fails; when every provider
@@ -493,8 +494,15 @@ def _post_json(url: str, payload: dict, headers: dict,
     except urllib.error.HTTPError as exc:
         try:
             detail = json.loads(exc.read().decode("utf-8", "replace"))
-            message = str(detail.get("error", {}).get("message", "")) \
-                or str(detail.get("error", "")) or f"HTTP {exc.code}"
+            err = detail.get("error", "") if isinstance(detail, dict) else ""
+            if isinstance(err, dict):
+                message = str(err.get("message", "") or "") or str(err)
+            elif isinstance(err, str):
+                message = err
+            else:
+                message = str(err)
+            if not message.strip():
+                message = f"HTTP {exc.code}"
         except Exception:  # noqa: BLE001 - non-JSON error body
             message = f"HTTP {exc.code}"
         raise _Retryable(message, exc.code) from exc
@@ -503,8 +511,12 @@ def _post_json(url: str, payload: dict, headers: dict,
 
 
 def _is_retryable(exc: Exception) -> bool:
+    # NOTE: 429 is deliberately NOT retryable — any 429 (quota or
+    # rate-limit) fails immediately in complete() (see below). A dead
+    # quota never recovers in 1-3s, and a rate limit is the provider's
+    # signal to stop, not to hammer it twice more.
     if isinstance(exc, _Retryable):
-        return exc.status is None or exc.status in (408, 429, 500, 502,
+        return exc.status is None or exc.status in (408, 500, 502,
                                                     503, 504)
     return False
 
@@ -512,7 +524,14 @@ def _is_retryable(exc: Exception) -> bool:
 def complete(provider: Provider, system: str, user: str,
              temperature: float = 0.2, timeout: float = 120.0) -> str:
     """One chat call; returns the model's text. Retries twice on
-    429/503/5xx or network errors, then raises AIProviderError."""
+    503/5xx or network errors, then raises AIProviderError. ANY 429
+    fails immediately with no retry: the old code only failed fast
+    when the error message contained the word "quota", but some 429
+    bodies carry no such word (a bare ``{"error": "..."}`` string, a
+    plain "Rate limit exceeded", or a body that fails to parse and
+    degrades to "HTTP 429") — those retried twice and, across a whole
+    job, wasted minutes on a dead quota. The status code is the
+    signal now; the message is only the human-readable reason."""
     if provider.transport == "gemini":
         url = (f"{provider.base_url}/models/{provider.model}"
                f":generateContent?key={provider.api_key}")
@@ -535,12 +554,10 @@ def complete(provider: Provider, system: str, user: str,
             return parse(_post_json(url, payload, headers, timeout))
         except Exception as exc:  # noqa: BLE001 - retry policy below
             last_exc = exc
-            if isinstance(exc, _Retryable) and exc.status == 429 \
-                    and "quota" in str(exc).lower():
-                # Fail fast on quota: a per-day quota will not recover
-                # in 1-3s, and retrying it across many calls wastes
-                # minutes. The fallback (if any) tries the next
-                # provider instead.
+            if isinstance(exc, _Retryable) and exc.status == 429:
+                # Fail fast on ANY 429 (quota or rate-limit, whatever
+                # the message says): neither recovers in 1-3s, and the
+                # fallback (if any) tries the next provider instead.
                 break
             if attempt < 2 and _is_retryable(exc):
                 logger.warning("AI call failed (%s), retry %d/2",

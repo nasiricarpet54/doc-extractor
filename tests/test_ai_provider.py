@@ -377,7 +377,12 @@ def test_quota_429_fails_fast_without_retry(monkeypatch):
     assert sleep.call_count == 0
 
 
-def test_non_quota_429_still_retries(monkeypatch):
+def test_non_quota_429_fails_fast_without_retry(monkeypatch):
+    """ANY 429 fails fast with no retry — even one whose message never
+    mentions quota (e.g. a plain "Rate limit exceeded"). The old code
+    only failed fast on the word "quota", so a dead quota whose error
+    body carried no such word retried twice per call and, across a
+    whole job, wasted minutes."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-xxxx")
     p = configured_providers()[0]
     calls = []
@@ -389,10 +394,56 @@ def test_non_quota_429_still_retries(monkeypatch):
             io.BytesIO(b'{"error": {"message": "Rate limit exceeded, try again"}}'))
 
     with patch.object(ai_provider, "urlopen", fake_open), \
-            patch.object(ai_provider.time, "sleep"):
+            patch.object(ai_provider.time, "sleep") as sleep:
         with pytest.raises(AIProviderError):
             complete(p, "s", "u")
-    assert len(calls) == 3
+    assert len(calls) == 1
+    assert sleep.call_count == 0
+
+
+def test_429_with_string_error_body_fails_fast(monkeypatch):
+    """A 429 whose error body is a bare string (``{"error": "..."}``)
+    used to degrade to the message "HTTP 429" — no "quota" word — and
+    retried twice. The status code is the signal now, so it fails
+    fast and the real reason survives in the error."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-xxxx")
+    p = configured_providers()[0]
+    calls = []
+
+    def fake_open(request, timeout=None):
+        calls.append(1)
+        raise urllib.error.HTTPError(
+            "http://x", 429, "too many", {},
+            io.BytesIO(b'{"error": "Quota exceeded for this API"}'))
+
+    with patch.object(ai_provider, "urlopen", fake_open), \
+            patch.object(ai_provider.time, "sleep") as sleep:
+        with pytest.raises(AIProviderError) as excinfo:
+            complete(p, "s", "u")
+    assert len(calls) == 1
+    assert sleep.call_count == 0
+    assert "Quota exceeded" in str(excinfo.value)
+
+
+def test_429_fails_fast_in_fallback_without_per_provider_retry(monkeypatch):
+    """In the fallback path a 429 on one provider moves to the next
+    provider immediately — one call per provider, no retry sleeps."""
+    providers = [_fake_provider("gemini"), _fake_provider("openrouter")]
+    calls = []
+
+    def fake_open(request, timeout=None):
+        calls.append(request.full_url)
+        raise urllib.error.HTTPError(
+            "http://x", 429, "too many", {},
+            io.BytesIO(b'{"error": {"message": "Rate limit exceeded"}}'))
+
+    with patch.object(ai_provider, "urlopen", fake_open), \
+            patch.object(ai_provider.time, "sleep") as sleep:
+        with pytest.raises(AIProviderError) as excinfo:
+            complete_with_fallback(providers, "s", "u")
+    assert excinfo.value.all_failed is True
+    assert len(calls) == 2  # one per provider, no retries
+    assert sleep.call_count == 0
 
 
 # ---------------------------------------------------------------------------
