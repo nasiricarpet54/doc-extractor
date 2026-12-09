@@ -78,6 +78,14 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_WORKERS = max(1, int(os.environ.get("DOC_EXTRACTOR_MAX_WORKERS", "1")))
 _extraction_semaphore = threading.BoundedSemaphore(MAX_WORKERS)
 
+# Total wall-clock budget for the whole interactive AI phase
+# (concepts + key points + translation) of one extraction. A slow
+# provider (e.g. a free-tier model taking ~20s per chapter call)
+# can delay the book, never block it: when the budget passes, no
+# NEW chapter call starts and the book finishes with whatever the
+# AI produced so far (ai_status records the partial result).
+INTERACTIVE_AI_BUDGET_SECONDS = 300.0
+
 from contextlib import asynccontextmanager
 
 
@@ -208,9 +216,13 @@ def _set(job_id: str, **kw):
         _save_job_meta(job_id)
 
 
-def _progress(job_id: str):
+def _progress(job_id: str, scale: float = 1.0):
+    # ``scale`` maps the extraction phase onto the first part of the
+    # job's progress bar; the interactive phase reports 0.5-0.9
+    # afterwards (a bare extract_file reports 1.0 only at the end,
+    # which would otherwise jump the bar to full before the AI phase).
     def cb(done: int, total: int):
-        _set(job_id, progress=round(done / max(1, total), 4))
+        _set(job_id, progress=round(done / max(1, total) * scale, 4))
     return cb
 
 
@@ -352,7 +364,9 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
         try:
             _set(job_id, status="processing", progress=0.0)
             out_dir = _job_dir(job_id)
-            result = extract_file(input_path, out_dir, _progress(job_id))
+            result = extract_file(input_path, out_dir,
+                                  _progress(job_id, scale=0.5))
+            _set(job_id, progress=0.5)
             # extractors name the result after the saved input file ("input.pdf");
             # show the real file name instead.
             result["filename"] = filename
@@ -392,6 +406,12 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
             translation_summary = None
             ai_status: dict[str, str] = {}
             job = _get_job(job_id) or {}
+            # One wall-clock budget for the whole interactive phase
+            # (concepts + key points + translation). A slow provider
+            # stops starting NEW chapter calls when it passes; the
+            # book then finishes with whatever was produced so far
+            # instead of polling "processing" for tens of minutes.
+            ai_deadline = time.monotonic() + INTERACTIVE_AI_BUDGET_SECONDS
             if job.get("interactive", True):
                 provider_or_list = _resolve_job_provider(
                     job, custom_provider, preset_api_key, ai_providers)
@@ -406,8 +426,9 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                 else:
                     provider = provider_or_list
                     try:
-                        concepts = generate_concepts(provider, result,
-                                                     chapters)
+                        concepts = generate_concepts(
+                            provider, result, chapters,
+                            deadline=ai_deadline, call_timeout=60.0)
                         ai_status["concepts"] = (
                             "ok" if (concepts or {}).get("concepts")
                             else "empty: the model produced no valid concepts")
@@ -419,9 +440,17 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                         ai_status["concepts"] = (
                             "failed: concept generation raised an error "
                             "(see the server log)")
+                    _set(job_id, progress=0.7)
+                    if time.monotonic() > ai_deadline:
+                        done_ch = len((concepts or {}).get("by_chapter") or [])
+                        if 0 < done_ch < len(chapters or []):
+                            ai_status["concepts"] = (
+                                f"partial: time budget — {done_ch} of "
+                                f"{len(chapters or [])} chapters")
                     try:
-                        key_points = generate_key_points(provider, result,
-                                                         chapters)
+                        key_points = generate_key_points(
+                            provider, result, chapters,
+                            deadline=ai_deadline, call_timeout=60.0)
                         ai_status["key_points"] = (
                             "ok" if (key_points or {}).get("chapters")
                             else "empty: the model produced no valid key points")
@@ -433,13 +462,21 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                         ai_status["key_points"] = (
                             "failed: key-point generation raised an error "
                             "(see the server log)")
+                    _set(job_id, progress=0.85)
+                    if time.monotonic() > ai_deadline:
+                        done_ch = len((key_points or {}).get("chapters") or [])
+                        if 0 < done_ch < len(chapters or []):
+                            ai_status["key_points"] = (
+                                f"partial: time budget — {done_ch} of "
+                                f"{len(chapters or [])} chapters")
                     if job.get("translate"):
                         lang = job.get("translate_lang") or "fa"
                         if lang not in LANG_NAMES:
                             lang = "fa"
                         try:
                             translation = translate_book(
-                                provider, result, chapters, lang)
+                                provider, result, chapters, lang,
+                                deadline=ai_deadline, call_timeout=60.0)
                         except Exception:  # noqa: BLE001
                             logger.exception(
                                 "translation failed for job %s", job_id)
@@ -1271,6 +1308,7 @@ async def job_status(job_id: str):
         raise HTTPException(404, "کاری با این شناسه یافت نشد.")
     return {"job_id": job_id, "filename": job["filename"],
             "status": job["status"], "progress": job["progress"],
+            "created_at": job.get("created_at"),
             "error": job.get("error"),
             "save_to_exam": job.get("save_to_exam", False),
             "exam": job.get("exam"),

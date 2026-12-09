@@ -39,6 +39,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 
 from app.ai_provider import (AIProviderError, Provider, complete,
                              complete_with_fallback)
@@ -72,17 +73,21 @@ TRANSLATE_SYSTEM = (
 )
 
 
-def _call_ai(provider_or_list, system: str, user: str) -> str:
+def _call_ai(provider_or_list, system: str, user: str,
+             timeout: float = 120.0) -> str:
     """One chat call through a single Provider or a provider list.
 
     A list goes through :func:`complete_with_fallback` (tries each
     provider in order); a single Provider goes through
     :func:`complete`. ``complete`` stays module-level so tests can
-    stub it, as they already do."""
+    stub it, as they already do. ``timeout`` bounds one attempt
+    (the interactive phase passes a shorter one so a slow free
+    model cannot eat the whole job budget on a single chapter)."""
     if isinstance(provider_or_list, list):
-        text, _ = complete_with_fallback(provider_or_list, system, user)
+        text, _ = complete_with_fallback(provider_or_list, system, user,
+                                         timeout=timeout)
         return text
-    return complete(provider_or_list, system, user)
+    return complete(provider_or_list, system, user, timeout=timeout)
 
 
 def parse_json_response(text: str):
@@ -167,14 +172,21 @@ def _validate_concepts(items, chapter: dict, chapter_norm: str,
 
 def generate_concepts(provider: Provider | list[Provider] | None,
                       result: dict,
-                      chapters: list[dict]) -> dict:
+                      chapters: list[dict],
+                      deadline: float | None = None,
+                      call_timeout: float = 60.0) -> dict:
     """Generate concept popups for the book.
 
     ``provider`` is one Provider or a list of Providers (tried in
     order). Returns {"concepts": {id: {term, page, explanation, example,
     related: [ids], chapter}}, "by_chapter": [{title, start_page,
     concept_ids}]}. Empty (no concepts) when there is no provider or
-    every call fails — the book then renders plain."""
+    every call fails — the book then renders plain.
+
+    ``deadline`` (``time.monotonic()``) bounds the whole phase: when
+    it passes, no NEW chapter call starts and the chapters done so
+    far are returned — a slow provider can delay the book, never
+    block it forever. ``call_timeout`` bounds one AI attempt."""
     out = {"concepts": {}, "by_chapter": []}
     if provider is None or not chapters:
         return out
@@ -187,8 +199,13 @@ def generate_concepts(provider: Provider | list[Provider] | None,
             continue
         candidates = extract_candidates(result, chapter)
         prompt = _concept_prompt(book_title, chapter, text, candidates)
+        if deadline is not None and time.monotonic() > deadline:
+            logger.warning("concepts: time budget exceeded, stopping "
+                           "after chapter %s", chapter["index"])
+            break
         try:
-            raw = _call_ai(provider, CONCEPT_SYSTEM, prompt)
+            raw = _call_ai(provider, CONCEPT_SYSTEM, prompt,
+                           timeout=call_timeout)
         except AIProviderError as exc:
             logger.warning("concepts: chapter %s failed: %s",
                            chapter["index"], exc)
@@ -308,7 +325,9 @@ def _validate_key_points(parsed, chapter_norm: str, chapter_words: set[str],
 
 def generate_key_points(provider: Provider | list[Provider] | None,
                         result: dict,
-                        chapters: list[dict]) -> dict:
+                        chapters: list[dict],
+                        deadline: float | None = None,
+                        call_timeout: float = 60.0) -> dict:
     """Key points + important sentences per chapter (one AI call each).
 
     ``provider`` is one Provider or a list of Providers (tried in
@@ -316,7 +335,11 @@ def generate_key_points(provider: Provider | list[Provider] | None,
     points: [], important_sentences: [{sentence, page}]}]}. Empty when
     there is no provider or every call fails — the caller falls back to
     deterministic sentences from the book text (verbatim, never
-    invented)."""
+    invented).
+
+    ``deadline`` (``time.monotonic()``) bounds the whole phase: when
+    it passes, no NEW chapter call starts and the chapters done so
+    far are returned. ``call_timeout`` bounds one AI attempt."""
     out = {"chapters": []}
     if provider is None or not chapters:
         return out
@@ -330,8 +353,13 @@ def generate_key_points(provider: Provider | list[Provider] | None,
         page_norms = {p: normalize_term(t)
                       for p, t in chapter_page_texts(result, chapter).items()}
         prompt = _key_points_prompt(book_title, chapter, text)
+        if deadline is not None and time.monotonic() > deadline:
+            logger.warning("key points: time budget exceeded, stopping "
+                           "after chapter %s", chapter["index"])
+            break
         try:
-            raw = _call_ai(provider, CONCEPT_SYSTEM, prompt)
+            raw = _call_ai(provider, CONCEPT_SYSTEM, prompt,
+                           timeout=call_timeout)
         except AIProviderError as exc:
             logger.warning("key points: chapter %s failed: %s",
                            chapter["index"], exc)
@@ -370,7 +398,9 @@ def _translate_prompt(target_name: str, pages: dict[int, str]) -> str:
 def translate_book(provider: Provider | list[Provider] | None,
                    result: dict,
                    chapters: list[dict],
-                   target_lang: str) -> dict:
+                   target_lang: str,
+                   deadline: float | None = None,
+                   call_timeout: float = 60.0) -> dict:
     """Translate the book's text, per chapter.
 
     ``provider`` is one Provider or a list of Providers (tried in
@@ -388,8 +418,13 @@ def translate_book(provider: Provider | list[Provider] | None,
         if not pages:
             continue
         prompt = _translate_prompt(target_name, pages)
+        if deadline is not None and time.monotonic() > deadline:
+            logger.warning("translate: time budget exceeded, stopping "
+                           "after chapter %s", chapter["index"])
+            break
         try:
-            raw = _call_ai(provider, TRANSLATE_SYSTEM, prompt)
+            raw = _call_ai(provider, TRANSLATE_SYSTEM, prompt,
+                           timeout=call_timeout)
         except AIProviderError as exc:
             logger.warning("translate: chapter %s failed: %s",
                            chapter["index"], exc)

@@ -13,7 +13,8 @@ from unittest.mock import patch
 import pytest
 
 from app import ai_generate
-from app.ai_generate import generate_concepts, parse_json_response, translate_book
+from app.ai_generate import (generate_concepts, generate_key_points,
+                                parse_json_response, translate_book)
 
 
 def _result():
@@ -172,3 +173,88 @@ def test_translate_provider_error_keeps_pages_empty():
                       side_effect=AIProviderError("503")):
         out = translate_book(object(), _result(), _chapters(), "en")
     assert out["pages"] == {}
+
+
+# ------------------------------------------------------- interactive budget
+# (0.16.1: a slow provider must delay the book, never block it —
+# no NEW chapter call starts after the deadline passes.)
+
+def _result_5chapters():
+    pages = []
+    for i in range(1, 6):
+        pages.append({"page": i, "blocks": [
+            {"type": "heading", "text": f"فصل {i}"},
+            {"type": "text", "text": f"متن فصل {i} درباره نقشه و راهنما است."},
+        ]})
+    return {"filename": "کتاب آزمون.pdf", "pages": pages}
+
+
+def _chapters_5():
+    return [{"index": i, "title": f"فصل {i}",
+             "start_page": i, "end_page": i} for i in range(1, 6)]
+
+
+def _concepts_reply():
+    return json.dumps([
+        {"term": "نقشه", "explanation": "نقشه یک تصویر کوچک‌شده است.",
+         "example": "نقشه‌ی پارک نشان می‌دهد زمین بازی کجاست.",
+         "page": 1, "related": ["راهنمای نقشه"]},
+        {"term": "راهنمای نقشه", "explanation": "جعبه‌ای کنار نقشه است.",
+         "example": "مثل کلید یک بازی.",
+         "page": 1, "related": ["نقشه"]},
+    ], ensure_ascii=False)
+
+
+def test_call_ai_passes_timeout():
+    from app.ai_generate import _call_ai
+    provider = object()
+    with patch.object(ai_generate, "complete",
+                      return_value="x") as m:
+        assert _call_ai(provider, "sys", "usr", timeout=7.0) == "x"
+        m.assert_called_once_with(provider, "sys", "usr", timeout=7.0)
+    with patch.object(ai_generate, "complete_with_fallback",
+                      return_value=("x", "p")) as m:
+        assert _call_ai([provider], "sys", "usr", timeout=7.0) == "x"
+        m.assert_called_once_with([provider], "sys", "usr", timeout=7.0)
+
+
+def test_generate_concepts_past_deadline_makes_no_call():
+    import time
+    from app.ai_generate import _call_ai
+    with patch.object(ai_generate, "_call_ai") as m:
+        out = generate_concepts(object(), _result_5chapters(),
+                                _chapters_5(),
+                                deadline=time.monotonic() - 1.0)
+    m.assert_not_called()
+    assert out == {"concepts": {}, "by_chapter": []}
+
+
+def test_generate_concepts_stops_after_budget():
+    import time
+    calls = []
+
+    def slow_call(*args, **kwargs):
+        calls.append(1)
+        time.sleep(0.3)
+        return _concepts_reply()
+
+    with patch.object(ai_generate, "_call_ai", slow_call):
+        t0 = time.monotonic()
+        out = generate_concepts(object(), _result_5chapters(),
+                                _chapters_5(),
+                                deadline=t0 + 0.5)
+        elapsed = time.monotonic() - t0
+    assert 1 <= len(calls) < 5  # stopped early, never ran all chapters
+    assert elapsed < 3.0
+    assert out["concepts"]  # the chapters done before the budget count
+
+
+def test_generate_key_points_past_deadline_makes_no_call():
+    import time
+    from app.ai_generate import generate_key_points
+    with patch.object(ai_generate, "_call_ai") as m:
+        out = generate_key_points(object(), _result_5chapters(),
+                                  _chapters_5(),
+                                  deadline=time.monotonic() - 1.0)
+    m.assert_not_called()
+    assert out == {"chapters": []}

@@ -100,7 +100,7 @@ def test_interactive_wiring_with_fake_provider(isolated_jobs, monkeypatch):
     translation, book.html carries them, and the ZIP has translated.txt."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
 
-    def fake_concepts(provider, result, chapters):
+    def fake_concepts(provider, result, chapters, **kwargs):
         assert provider.id == "gemini"
         return {"concepts": {
                     "c1": {"term": "نقشه", "page": 1,
@@ -111,7 +111,7 @@ def test_interactive_wiring_with_fake_provider(isolated_jobs, monkeypatch):
                                 "start_page": chapters[0]["start_page"],
                                 "concept_ids": ["c1"]}]}
 
-    def fake_translate(provider, result, chapters, target_lang):
+    def fake_translate(provider, result, chapters, target_lang, **kwargs):
         assert target_lang == "fa"
         return {"lang": "fa", "pages": {1: "ترجمهٔ آزمایشی صفحهٔ یک."}}
 
@@ -145,7 +145,7 @@ def test_custom_key_is_never_stored(isolated_jobs, monkeypatch):
     secret = "sk-custom-SECRET-VALUE-12345"
     calls = []
 
-    def fake_concepts(provider, result, chapters):
+    def fake_concepts(provider, result, chapters, **kwargs):
         calls.append(provider)
         return {"concepts": {}, "by_chapter": []}
 
@@ -178,7 +178,7 @@ def test_preset_key_is_never_stored(isolated_jobs, monkeypatch):
     secret = "sk-panel-gemini-123"
     calls = []
 
-    def fake_concepts(provider, result, chapters):
+    def fake_concepts(provider, result, chapters, **kwargs):
         calls.append(provider)
         return {"concepts": {}, "by_chapter": []}
 
@@ -298,10 +298,10 @@ def test_keypoints_endpoint_with_fake_provider(isolated_jobs, monkeypatch):
     /keypoints endpoint serves them, and ai_status records ok."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
 
-    def fake_concepts(provider, result, chapters):
+    def fake_concepts(provider, result, chapters, **kwargs):
         return {"concepts": {}, "by_chapter": []}
 
-    def fake_key_points(provider, result, chapters):
+    def fake_key_points(provider, result, chapters, **kwargs):
         return {"chapters": [{
             "chapter": chapters[0]["title"],
             "start_page": chapters[0]["start_page"],
@@ -348,3 +348,45 @@ def test_keypoints_endpoint_no_key_is_503_visible(isolated_jobs, monkeypatch):
         # A job that never existed is still a plain 404.
         assert client.get("/api/jobs/nope/keypoints").status_code == 404
         assert client.get("/api/jobs/nope/concepts").status_code == 404
+
+
+def test_job_status_includes_created_at(isolated_jobs, monkeypatch):
+    """The job status carries created_at (epoch seconds) so the Mini
+    App can bound a long-running conversion (stale after 15 min)
+    instead of polling forever."""
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client)
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert isinstance(s.get("created_at"), (int, float))
+        assert s["created_at"] > 0
+
+
+def test_interactive_phase_bounded_by_budget(isolated_jobs, monkeypatch):
+    """A slow provider cannot hold the job in processing forever: with
+    a tiny budget the extraction still finishes (done) with whatever
+    the AI produced so far, and the book files exist. Regression test
+    for the tourism refresh, whose 22 free-model calls took ~8 min
+    with progress stuck at 0.0 and no bound at all."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main_mod, "INTERACTIVE_AI_BUDGET_SECONDS", 0.6)
+
+    def slow_concepts(provider, result, chapters, **kwargs):
+        time.sleep(0.5)
+        return {"concepts": {}, "by_chapter": []}
+
+    def slow_key_points(provider, result, chapters, **kwargs):
+        time.sleep(0.5)
+        return {"chapters": []}
+
+    monkeypatch.setattr(main_mod, "generate_concepts", slow_concepts)
+    monkeypatch.setattr(main_mod, "generate_key_points", slow_key_points)
+    t0 = time.time()
+    with TestClient(app) as client:
+        job_id = _upload_and_wait(client, data={"ai_provider": "gemini"},
+                                  timeout=60)
+        elapsed = time.time() - t0
+        s = client.get(f"/api/jobs/{job_id}").json()
+        assert s["status"] == "done"
+        assert elapsed < 30
+        assert (isolated_jobs / job_id / "book.html").exists()
+        assert (isolated_jobs / job_id / "extracted.json").exists()
