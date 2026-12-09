@@ -28,7 +28,8 @@ import logging
 import re
 
 from .ai_generate import parse_json_response
-from .ai_provider import AIProviderError, Provider, complete
+from .ai_provider import (AIProviderError, Provider, complete,
+                          complete_with_fallback)
 from .exam_questions import (
     _clean,
     _digits,
@@ -39,6 +40,16 @@ from .exam_questions import (
 logger = logging.getLogger(__name__)
 
 __all__ = ["ExcelQuestionsError", "parse_excel_questions"]
+
+
+def _call_ai(provider_or_list, system: str, user: str) -> str:
+    """One chat call through a single Provider or a provider list
+    (failover in order) — see :func:`app.exam_questions._call_ai`."""
+    if isinstance(provider_or_list, list):
+        text, _ = complete_with_fallback(provider_or_list, system, user)
+        return text
+    return complete(provider_or_list, system, user)
+
 
 MAX_EXCEL_ROWS = 500  # same cap as the Worker's MAX_QUESTIONS_PER_UPLOAD
 
@@ -181,13 +192,16 @@ def _parse_correct(cell, options: list[str]) -> str | None:
     return None
 
 
-def _classify_difficulty_batch(provider: Provider,
+def _classify_difficulty_batch(provider: Provider | list[Provider],
                                rows: list[dict]) -> dict[int, str]:
     """ONE Gemini call for rows whose difficulty cell was empty or
-    unknown, classified from the question text only. Returns
+    unknown, classified from the question text only. ``provider`` is
+    one Provider or a list of Providers (tried in order). Returns
     {excel_row_number: difficulty}. Empty when AI is unavailable or the
     reply is unusable — those rows fall back to «medium» with a visible
-    warning, never a silent guess."""
+    warning, never a silent guess. (An all-provider failure also just
+    defaults the rows: difficulty is a nice-to-have, never a reason to
+    fail the whole bank.)"""
     if provider is None or not rows:
         return {}
     items = [{"row": r["row"], "question": r["question_text"]}
@@ -195,7 +209,7 @@ def _classify_difficulty_batch(provider: Provider,
     prompt = ("سختی هر سؤال زیر را فقط از روی متن خود سؤال تعیین کن:\n"
               + json.dumps(items, ensure_ascii=False))
     try:
-        data = parse_json_response(complete(provider, _DIFF_SYSTEM, prompt))
+        data = parse_json_response(_call_ai(provider, _DIFF_SYSTEM, prompt))
     except AIProviderError as exc:
         logger.warning("excel difficulty classify failed: %s", exc)
         return {}
@@ -230,8 +244,11 @@ def _find_header(rows: list[tuple]) -> tuple[int, dict[int, str]] | None:
 
 def parse_excel_questions(data: bytes, filename: str,
                           defaults: dict | None = None,
-                          provider: Provider | None = None) -> dict:
+                          provider: Provider | list[Provider] | None = None) -> dict:
     """Parse an .xlsx question bank into the Mini App question shape.
+
+    ``provider`` is one Provider or a list of Providers (tried in
+    order) for the difficulty-classification call.
 
     ``defaults``: {grade, subject, chapter} used when a column is absent
     or a cell is empty. Returns the exam-questions.json payload:

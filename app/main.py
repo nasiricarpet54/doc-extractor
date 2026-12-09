@@ -43,10 +43,12 @@ from pydantic import BaseModel
 
 from app.ai_generate import (LANG_NAMES, generate_concepts,
                              generate_key_points, translate_book)
-from app.ai_provider import (AIProviderError, configured_providers,
-                             default_provider, delete_saved_key,
-                             list_all_providers, list_providers,
-                             resolve_provider, save_key)
+from app.ai_provider import (AIProviderError, complete,
+                             configured_providers, default_provider,
+                             delete_saved_key, list_all_providers,
+                             list_providers, parse_providers_list,
+                             provider_from_spec, resolve_provider, save_key,
+                             short_reason)
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.exam_questions import (ExamQuestionsError, build_exam_questions,
@@ -304,9 +306,40 @@ def _build_zip(job_id: str) -> Path:
     return zpath
 
 
+def _resolve_job_provider(job: dict, custom_provider: dict | None,
+                          preset_api_key: str | None,
+                          ai_providers: list | None):
+    """Resolve the AI provider(s) for one job.
+
+    A parsed ``ai_providers`` list (the Mini App Worker sends one with
+    every call) wins: it is used as-is, in order, with failover. An
+    empty/missing list falls back to the old per-job choice
+    (``ai_provider`` + one-off custom/preset key, else the server
+    default). Returns one Provider, a list of Providers, or None.
+    The list itself is never stored on the job (it holds keys) — it
+    only travels as a background-task argument."""
+    if ai_providers:
+        return list(ai_providers)
+    try:
+        return resolve_provider(job.get("ai_provider") or "",
+                                custom_provider, api_key=preset_api_key)
+    except AIProviderError:
+        return None
+
+
+def _provider_label(provider_or_list) -> str | None:
+    """Short id for the ai summary: one id, or the tried ids joined."""
+    if provider_or_list is None:
+        return None
+    if isinstance(provider_or_list, list):
+        return ",".join(p.id for p in provider_or_list)
+    return provider_or_list.id
+
+
 def _run_extraction(job_id: str, filename: str, input_path: Path,
                     custom_provider: dict | None = None,
-                    preset_api_key: str | None = None):
+                    preset_api_key: str | None = None,
+                    ai_providers: list | None = None):
     # one extraction at a time (see MAX_WORKERS): a full book already
     # takes most of a 1 GB container, and two at once would OOM it.
     # The result itself is NOT kept in memory — it lives in
@@ -360,13 +393,9 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
             ai_status: dict[str, str] = {}
             job = _get_job(job_id) or {}
             if job.get("interactive", True):
-                try:
-                    provider = resolve_provider(
-                        job.get("ai_provider") or "", custom_provider,
-                        api_key=preset_api_key)
-                except AIProviderError:
-                    provider = None
-                if provider is None:
+                provider_or_list = _resolve_job_provider(
+                    job, custom_provider, preset_api_key, ai_providers)
+                if provider_or_list is None:
                     # resolve_provider returns None (no raise) when the
                     # choice cannot be satisfied — e.g. no key
                     # configured and none supplied.
@@ -375,6 +404,7 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                         "key_points": "skipped: no AI provider is configured for this job",
                     }
                 else:
+                    provider = provider_or_list
                     try:
                         concepts = generate_concepts(provider, result,
                                                      chapters)
@@ -426,7 +456,7 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
                             "concepts": len((concepts or {}).get("concepts") or {}),
                             "key_points": len((key_points or {}).get("chapters") or []),
                             "chapters": len(chapters or []),
-                            "provider": provider.id,
+                            "provider": _provider_label(provider_or_list),
                         }
             if ai_status:
                 result["ai_status"] = ai_status
@@ -461,7 +491,7 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
             if spec:
                 _run_exam_questions_step(job_id, result, spec,
                                          custom_provider, preset_api_key,
-                                         job)
+                                         job, ai_providers)
             _set(job_id, status="done", progress=1.0,
                  ai=ai_summary, translation=translation_summary)
         except Exception as exc:  # noqa: BLE001
@@ -482,22 +512,22 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
 def _run_exam_questions_step(job_id: str, result: dict, spec: dict,
                              custom_provider: dict | None,
                              preset_api_key: str | None,
-                             job: dict | None = None) -> None:
+                             job: dict | None = None,
+                             ai_providers: list | None = None) -> None:
     """Build exam-questions.json from an extraction ``result``.
 
     Writes the file into the job dir and records a summary on the job
     (``exam_questions``). Never raises: a failure becomes an error
-    summary, never a failed extraction.
+    summary, never a failed extraction. When every AI provider fails,
+    the summary's ``error`` carries the Persian all-fail reason naming
+    the providers tried (not a generic fallback) so the Mini App panel
+    can show it.
     """
     job = job if job is not None else (_get_job(job_id) or {})
     try:
-        try:
-            provider = resolve_provider(
-                job.get("ai_provider") or "", custom_provider,
-                api_key=preset_api_key)
-        except AIProviderError:
-            provider = None
-        payload = build_exam_questions(result, spec, provider)
+        provider_or_list = _resolve_job_provider(
+            job, custom_provider, preset_api_key, ai_providers)
+        payload = build_exam_questions(result, spec, provider_or_list)
         payload["source"]["job_id"] = job_id
         if spec.get("source_job_id"):
             payload["source"]["source_job_id"] = spec["source_job_id"]
@@ -511,6 +541,10 @@ def _run_exam_questions_step(job_id: str, result: dict, spec: dict,
             "errors": [r.get("error", "") for r in payload["rejected"]][:5]})
     except ExamQuestionsError as exc:
         _set(job_id, exam_questions={"status": "error", "error": str(exc)})
+    except AIProviderError as exc:
+        # an all-provider failure raised out of the question build:
+        # keep the Persian reason naming the providers tried.
+        _set(job_id, exam_questions={"status": "error", "error": str(exc)})
     except Exception:  # noqa: BLE001
         logger.exception("exam questions failed for job %s", job_id)
         _set(job_id, exam_questions={
@@ -521,7 +555,8 @@ def _run_exam_questions_step(job_id: str, result: dict, spec: dict,
 
 def _run_exam_questions_only(job_id: str, source_job_id: str, spec: dict,
                              custom_provider: dict | None = None,
-                             preset_api_key: str | None = None):
+                             preset_api_key: str | None = None,
+                             ai_providers: list | None = None):
     """Question job over an ALREADY-extracted job (the book path): no
     re-extraction, just load the source job's extracted.json and run
     the question step on it. Runs as its own background task."""
@@ -537,7 +572,8 @@ def _run_exam_questions_only(job_id: str, source_job_id: str, spec: dict,
         _set(job_id, status="error", error=f"خواندن نتیجهٔ کتاب ناموفق بود: {exc}")
         return
     _run_exam_questions_step(job_id, result, spec,
-                             custom_provider, preset_api_key)
+                             custom_provider, preset_api_key,
+                             ai_providers=ai_providers)
     job = _get_job(job_id) or {}
     summary = job.get("exam_questions") or {}
     if summary.get("status") == "done":
@@ -551,7 +587,8 @@ def _run_excel_questions_only(job_id: str, filename: str,
                               input_path: Path, spec: dict,
                               ai_provider: str = "",
                               custom_provider: dict | None = None,
-                              preset_api_key: str | None = None) -> None:
+                              preset_api_key: str | None = None,
+                              ai_providers: list | None = None) -> None:
     """Question job over an .xlsx question bank (Mini App Phase 2.3):
     no extraction, just parse the workbook rows into exam-questions.json
     and record a summary on the job (``exam_questions``). Never raises:
@@ -567,17 +604,16 @@ def _run_excel_questions_only(job_id: str, filename: str,
              error=f"خواندن فایل اکسل ناموفق بود: {exc}")
         return
     try:
-        try:
-            provider = resolve_provider(
-                ai_provider or "", custom_provider, preset_api_key)
-        except Exception:  # noqa: BLE001
-            provider = None
+        job = _get_job(job_id) or {}
+        provider_or_list = _resolve_job_provider(
+            {"ai_provider": ai_provider}, custom_provider, preset_api_key,
+            ai_providers)
         result = parse_excel_questions(
             data, filename,
             defaults={"grade": spec.get("grade") or "",
                       "subject": spec.get("subject") or "",
                       "chapter": spec.get("chapter") or ""},
-            provider=provider)
+            provider=provider_or_list)
     except ExcelQuestionsError as exc:
         _set(job_id, status="error", error=str(exc))
         return
@@ -599,7 +635,8 @@ def _run_excel_questions_only(job_id: str, filename: str,
 
 def _run_inbook_only(job_id: str, source_job_id: str, spec: dict,
                      custom_provider: dict | None = None,
-                     preset_api_key: str | None = None):
+                     preset_api_key: str | None = None,
+                     ai_providers: list | None = None):
     """In-book question job over an ALREADY-extracted job (the book
     path): load the source job's extracted.json and run the detector
     on it. Writes inbook-questions.json and records a summary on the
@@ -618,15 +655,11 @@ def _run_inbook_only(job_id: str, source_job_id: str, spec: dict,
         return
     job = _get_job(job_id) or {}
     try:
-        try:
-            provider = resolve_provider(
-                job.get("ai_provider") or "", custom_provider,
-                api_key=preset_api_key)
-        except AIProviderError:
-            provider = None
+        provider_or_list = _resolve_job_provider(
+            job, custom_provider, preset_api_key, ai_providers)
         payload = detect_inbook_questions(
             result, spec.get("grade") or "", spec.get("subject") or "",
-            provider)
+            provider_or_list)
         payload["source"]["job_id"] = source_job_id
         (_job_dir(job_id) / "inbook-questions.json").write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
@@ -637,6 +670,10 @@ def _run_inbook_only(job_id: str, source_job_id: str, spec: dict,
             "rejected": payload["counts"]["rejected"],
             "errors": [r.get("error", "") for r in payload["rejected"]][:5]})
     except ValueError as exc:
+        _set(job_id, inbook_questions={"status": "error", "error": str(exc)})
+    except (AIProviderError, ExamQuestionsError) as exc:
+        # an all-provider failure raised out of the detector: keep the
+        # Persian reason naming the providers tried.
         _set(job_id, inbook_questions={"status": "error", "error": str(exc)})
     except Exception:  # noqa: BLE001
         logger.exception("in-book questions failed for job %s", job_id)
@@ -663,6 +700,7 @@ async def inbook_questions_endpoint(background_tasks: BackgroundTasks,
                                     ai_custom_base_url: str = Form(""),
                                     ai_custom_api_key: str = Form(""),
                                     ai_custom_model: str = Form(""),
+                                    ai_providers: str = Form(""),
                                     send_to_telegram: bool = Form(False)):
     """Mini App Phase 2.1 — detect the questions printed inside an
     already-converted book (``source_job_id``): end-of-chapter
@@ -673,6 +711,11 @@ async def inbook_questions_endpoint(background_tasks: BackgroundTasks,
     endpoint never activates anything. Returns ``{"job_id": ...}``;
     poll ``/api/jobs/{id}`` (the ``inbook_questions`` summary) and
     fetch ``/api/jobs/{id}/inbook-questions`` when done.
+
+    ``ai_providers`` (optional, JSON list of {id, type, api_key,
+    base_url, model}) is tried in order with automatic failover; it
+    wins over ``ai_provider``/``ai_api_key``/``ai_custom_*``. The keys
+    in it live only in memory for this job — never stored or logged.
     """
     source_job_id = source_job_id.strip()
     if not source_job_id:
@@ -691,6 +734,7 @@ async def inbook_questions_endpoint(background_tasks: BackgroundTasks,
                            "model": ai_custom_model.strip()}
     elif ai_api_key.strip():
         preset_api_key = ai_api_key.strip()
+    providers = parse_providers_list(ai_providers)
     spec = {"grade": grade.strip(), "subject": subject.strip()}
     job_id = uuid.uuid4().hex[:12]
     d = _job_dir(job_id)
@@ -708,7 +752,8 @@ async def inbook_questions_endpoint(background_tasks: BackgroundTasks,
                         "exam_questions_spec": None}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_inbook_only, job_id, source_job_id,
-                              spec, custom_provider, preset_api_key)
+                              spec, custom_provider, preset_api_key,
+                              providers)
     return {"job_id": job_id}
 
 
@@ -720,6 +765,7 @@ def _start_job(filename: str, input_path: Path,
                translate: bool = False, translate_lang: str = "fa",
                custom_provider: dict | None = None,
                preset_api_key: str | None = None,
+               ai_providers: list | None = None,
                send_to_telegram: bool = True,
                exam_questions_spec: dict | None = None) -> str:
     """Create a job for an already-saved input file and start extraction.
@@ -729,6 +775,8 @@ def _start_job(filename: str, input_path: Path,
     ``custom_provider`` (a one-off custom AI key) and ``preset_api_key``
     (a one-off key for a preset provider) are passed through to the
     background task only — never stored in the job dict or job.json.
+    ``ai_providers`` (a parsed provider list, keys inside) travels the
+    same way: background-task argument only, never stored or logged.
     ``exam_questions_spec`` (Mini App Phase 2) makes the job also build
     exam-questions.json from the extraction result.
     """
@@ -747,7 +795,7 @@ def _start_job(filename: str, input_path: Path,
                         "exam_questions_spec": exam_questions_spec}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_extraction, job_id, filename, input_path,
-                              custom_provider, preset_api_key)
+                              custom_provider, preset_api_key, ai_providers)
     return job_id
 
 
@@ -762,6 +810,7 @@ class UrlRequest(BaseModel):
     ai_custom_base_url: str = ""
     ai_custom_api_key: str = ""
     ai_custom_model: str = ""
+    ai_providers: str = ""
     translate: bool = False
     translate_lang: str = "fa"
     send_to_telegram: bool = True
@@ -787,6 +836,7 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                            ai_custom_base_url: str = Form(""),
                            ai_custom_api_key: str = Form(""),
                            ai_custom_model: str = Form(""),
+                           ai_providers: str = Form(""),
                            translate: bool = Form(False),
                            translate_lang: str = Form("fa"),
                            send_to_telegram: bool = Form(True)):
@@ -824,6 +874,10 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                            "model": ai_custom_model.strip()}
     elif ai_api_key.strip():
         preset_api_key = ai_api_key.strip()
+    # a provider list (Mini App Worker): tried in order with failover;
+    # wins over the single-provider fields above. Keys live only in
+    # memory for this job — never stored in the job dict or job.json.
+    providers = parse_providers_list(ai_providers)
     if translate_lang not in LANG_NAMES:
         translate_lang = "fa"
     _start_job(file.filename, input_path, background_tasks,
@@ -832,6 +886,7 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                translate=translate, translate_lang=translate_lang,
                custom_provider=custom_provider,
                preset_api_key=preset_api_key,
+               ai_providers=providers,
                send_to_telegram=send_to_telegram)
     return {"job_id": job_id}
 
@@ -854,6 +909,7 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
                                   ai_custom_base_url: str = Form(""),
                                   ai_custom_api_key: str = Form(""),
                                   ai_custom_model: str = Form(""),
+                                  ai_providers: str = Form(""),
                                   send_to_telegram: bool = Form(False)):
     """Mini App Phase 2 — make four-choice questions, three paths:
 
@@ -898,6 +954,10 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
                            "model": ai_custom_model.strip()}
     elif ai_api_key.strip():
         preset_api_key = ai_api_key.strip()
+    # a provider list (Mini App Worker): tried in order with failover;
+    # wins over the single-provider fields above. Keys live only in
+    # memory for this job — never stored in the job dict or job.json.
+    providers = parse_providers_list(ai_providers)
 
     source_job_id = source_job_id.strip()
     if source_job_id:
@@ -921,7 +981,7 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
         _save_job_meta(job_id)
         background_tasks.add_task(_run_exam_questions_only, job_id,
                                   source_job_id, spec, custom_provider,
-                                  preset_api_key)
+                                  preset_api_key, providers)
         return {"job_id": job_id}
 
     if file is None or not file.filename:
@@ -959,7 +1019,7 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
         background_tasks.add_task(_run_excel_questions_only, job_id,
                                   file.filename, input_path, spec,
                                   ai_provider.strip(), custom_provider,
-                                  preset_api_key)
+                                  preset_api_key, providers)
         return {"job_id": job_id}
     job_id = uuid.uuid4().hex[:12]
     d = _job_dir(job_id)
@@ -981,6 +1041,7 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
                interactive=False, ai_provider=ai_provider.strip(),
                custom_provider=custom_provider,
                preset_api_key=preset_api_key,
+               ai_providers=providers,
                send_to_telegram=send_to_telegram,
                exam_questions_spec=spec)
     return {"job_id": job_id}
@@ -988,7 +1049,8 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
 
 def _run_url_extraction(job_id: str, url: str,
                         custom_provider: dict | None = None,
-                        preset_api_key: str | None = None):
+                        preset_api_key: str | None = None,
+                        ai_providers: list | None = None):
     """Download a link in the background, then run the normal extraction.
 
     The endpoint returns the job id immediately, so a slow host
@@ -1016,7 +1078,7 @@ def _run_url_extraction(job_id: str, url: str,
     downloaded.replace(input_path)
     _set(job_id, filename=filename)
     _run_extraction(job_id, filename, input_path,
-                    custom_provider, preset_api_key)
+                    custom_provider, preset_api_key, ai_providers)
 
 
 def _create_url_job(url: str, background_tasks: BackgroundTasks,
@@ -1025,6 +1087,7 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                     translate: bool, translate_lang: str,
                     custom_provider: dict | None,
                     preset_api_key: str | None,
+                    ai_providers: list | None = None,
                     send_to_telegram: bool = True) -> str:
     """Create a link job (status "downloading") and start its download.
 
@@ -1048,7 +1111,7 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                         "send_to_telegram": send_to_telegram}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_url_extraction, job_id, url,
-                              custom_provider, preset_api_key)
+                              custom_provider, preset_api_key, ai_providers)
     return job_id
 
 
@@ -1084,6 +1147,7 @@ async def extract_url_endpoint(payload: UrlRequest,
                            "model": payload.ai_custom_model.strip()}
     elif payload.ai_api_key.strip():
         preset_api_key = payload.ai_api_key.strip()
+    providers = parse_providers_list(payload.ai_providers or "")
     job_id = _create_url_job(payload.url, background_tasks,
                              payload.save_to_exam, payload.grade.strip(),
                              payload.subject.strip(),
@@ -1093,6 +1157,7 @@ async def extract_url_endpoint(payload: UrlRequest,
                              translate_lang=payload.translate_lang,
                              custom_provider=custom_provider,
                              preset_api_key=preset_api_key,
+                             ai_providers=providers,
                              send_to_telegram=payload.send_to_telegram)
     return {"job_id": job_id}
 
@@ -1108,6 +1173,38 @@ async def ai_providers():
             "all_providers": list_all_providers(),
             "default": default.id if default else None,
             "configured": [p.id for p in configured_providers()]}
+
+
+@app.post("/api/ai-test")
+async def ai_test_endpoint(type: str = Form(""),
+                           api_key: str = Form(""),
+                           base_url: str = Form(""),
+                           model: str = Form("")):
+    """Test one AI provider with a tiny completion ("Say OK").
+
+    Form fields: type (gemini|openai|openrouter|deepseek|custom),
+    api_key, base_url, model. ALWAYS returns HTTP 200 JSON:
+    {"ok": true, "provider": <type>} on success, {"ok": false,
+    "error": <short Persian message>} on failure. The key is never
+    echoed back, stored, or logged. The Mini App panel calls this
+    before saving a provider, so a dead key or a spent quota shows up
+    immediately instead of failing a whole extraction later."""
+    spec = {"id": type.strip(), "type": type.strip(),
+            "api_key": api_key.strip(), "base_url": base_url.strip(),
+            "model": model.strip()}
+    provider = provider_from_spec(spec)
+    if provider is None:
+        return {"ok": False,
+                "error": "نوع، کلید و مدل ارائه‌دهنده را کامل وارد کنید."}
+    try:
+        complete(provider, "You are a test assistant.",
+                 "Say OK", timeout=60.0)
+    except AIProviderError as exc:
+        return {"ok": False, "error": short_reason(str(exc))}
+    except Exception:  # noqa: BLE001 - any other failure is a test failure
+        logger.exception("ai-test failed for provider %s", provider.id)
+        return {"ok": False, "error": "آزمایش ارائه‌دهنده ناموفق بود."}
+    return {"ok": True, "provider": provider.id}
 
 
 @app.get("/api/telegram-status")
@@ -1140,7 +1237,8 @@ async def save_ai_key(payload: AiKeyRequest):
         save_key(provider, api_key)
     except ValueError:
         raise HTTPException(
-            400, "فقط کلید جمینای، OpenAI یا DeepSeek قابل ذخیره است.") from None
+            400, "فقط کلید جمینای، OpenAI، OpenRouter یا DeepSeek قابل "
+                 "ذخیره است.") from None
     return {"provider": provider, "saved": True}
 
 

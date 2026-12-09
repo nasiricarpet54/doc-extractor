@@ -48,7 +48,8 @@ import re
 from pathlib import Path
 
 from .ai_generate import parse_json_response
-from .ai_provider import AIProviderError, Provider, complete
+from .ai_provider import (AIProviderError, Provider, complete,
+                          complete_with_fallback)
 from .concepts import _is_chapter_heading, split_chapters
 
 logger = logging.getLogger(__name__)
@@ -574,10 +575,27 @@ def _validate_generated(item: dict, grade: str, subject: str,
     }
 
 
-def _classify(provider: Provider, text: str, grade: str, subject: str,
+def _call_ai(provider_or_list, system: str, user: str) -> str:
+    """One chat call through a single Provider or a provider list.
+
+    A list goes through :func:`complete_with_fallback` (tries each
+    provider in order); a single Provider goes through
+    :func:`complete`. Every AI call site in this module uses this so a
+    per-job ``ai_providers`` list works the same as the env default."""
+    if isinstance(provider_or_list, list):
+        text, _ = complete_with_fallback(provider_or_list, system, user)
+        return text
+    return complete(provider_or_list, system, user)
+
+
+def _classify(provider: Provider | list[Provider] | None, text: str,
+              grade: str, subject: str,
               chapter: str) -> tuple[str, str, str]:
     """Fill missing grade/subject/chapter from the text with one AI call.
     Falls back to the given values (or a plain default) when AI is off.
+    When every provider in a list fails, the all-fail reason is raised
+    (the job must fail with the Persian reason, not silently proceed
+    without grade/subject).
     """
     if grade and subject and chapter:
         return grade, subject, chapter
@@ -591,21 +609,26 @@ def _classify(provider: Provider, text: str, grade: str, subject: str,
         "اگر چیزی را نمی‌دانی، رشتهٔ خالی بگذار. متن:\n" + sample
     )
     try:
-        data = parse_json_response(complete(provider, _CLASSIFY_SYSTEM, prompt))
+        data = parse_json_response(_call_ai(provider, _CLASSIFY_SYSTEM, prompt))
         if isinstance(data, dict):
             grade = grade or str(data.get("grade") or "").strip()
             subject = subject or str(data.get("subject") or "").strip()
             chapter = chapter or str(data.get("chapter") or "").strip()
     except AIProviderError as exc:
+        if getattr(exc, "all_failed", False):
+            raise ExamQuestionsError(str(exc)) from exc
         logger.warning("classify failed: %s", exc)
     return grade, subject, chapter
 
 
-def _explain_batch(provider: Provider, rows: list[dict]) -> dict[int, str]:
+def _explain_batch(provider: Provider | list[Provider] | None,
+                   rows: list[dict]) -> dict[int, str]:
     """One AI call for up to 8 explanations, grounded in the questions.
 
     Returns {question_number: explanation}. Empty when AI is unavailable
     or the reply is unusable — those rows are rejected, never guessed.
+    When every provider in a list fails, the all-fail reason is raised
+    instead (the job must fail with the Persian reason).
     """
     if provider is None or not rows:
         return {}
@@ -624,8 +647,10 @@ def _explain_batch(provider: Provider, rows: list[dict]) -> dict[int, str]:
         + json.dumps(items, ensure_ascii=False)
     )
     try:
-        data = parse_json_response(complete(provider, _EXPLAIN_SYSTEM, prompt))
+        data = parse_json_response(_call_ai(provider, _EXPLAIN_SYSTEM, prompt))
     except AIProviderError as exc:
+        if getattr(exc, "all_failed", False):
+            raise ExamQuestionsError(str(exc)) from exc
         logger.warning("explain batch failed: %s", exc)
         return {}
     out: dict[int, str] = {}
@@ -662,10 +687,17 @@ def _interleave_by_difficulty(rows: list[dict]) -> list[dict]:
     return out
 
 
-def _generate_from_chunks(provider: Provider, chunks: list[dict],
+def _generate_from_chunks(provider: Provider | list[Provider] | None,
+                          chunks: list[dict],
                           grade: str, subject: str, chapter: str,
                           count: int) -> tuple[list[dict], list[dict]]:
-    """Round-robin Gemini batches over text chunks (v5 shape)."""
+    """Round-robin Gemini batches over text chunks (v5 shape).
+
+    When every provider in a list fails, the all-fail reason is raised
+    (fail fast: retrying the same dead list for every batch wastes
+    minutes). A single provider's transient failure still only rejects
+    that batch, as before.
+    """
     questions: list[dict] = []
     rejected: list[dict] = []
     seen: set[str] = set()
@@ -678,8 +710,10 @@ def _generate_from_chunks(provider: Provider, chunks: list[dict],
         angle = _ANGLES[batches % len(_ANGLES)]
         prompt = _generate_prompt(grade, subject, chapter, chunk["text"], angle)
         try:
-            data = parse_json_response(complete(provider, _GENERATE_SYSTEM, prompt))
+            data = parse_json_response(_call_ai(provider, _GENERATE_SYSTEM, prompt))
         except AIProviderError as exc:
+            if getattr(exc, "all_failed", False):
+                raise ExamQuestionsError(str(exc)) from exc
             logger.warning("generate batch %d failed: %s", batches, exc)
             rejected.append({"error": f"AI batch failed: {exc}"})
             batches += 1
@@ -712,11 +746,16 @@ def _generate_from_chunks(provider: Provider, chunks: list[dict],
 # --------------------------------------------------------------------------
 
 def build_exam_questions(result: dict, spec: dict,
-                         provider: Provider | None) -> dict:
+                         provider: Provider | list[Provider] | None) -> dict:
     """Run one question job over an extraction ``result``.
 
     ``spec``: {mode, grade, subject, chapter, chapter_filter, count,
-    key_text, key (parsed map)}. Returns the exam-questions.json payload.
+    key_text, key (parsed map)}. ``provider`` is one Provider, a list
+    of Providers (tried in order, see :func:`_call_ai`), or None.
+    Returns the exam-questions.json payload. Raises
+    :class:`ExamQuestionsError` when the question step cannot run — in
+    particular when every provider in a list fails, the error carries
+    the Persian all-fail reason naming the providers tried.
     """
     mode = (spec.get("mode") or "generate").strip().lower()
     if mode not in ("generate", "extract"):

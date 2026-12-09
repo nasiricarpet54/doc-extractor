@@ -217,9 +217,10 @@ def test_ai_providers_lists_all_presets(monkeypatch, isolated_jobs):
     # the panel sees every preset, with its configured flag
     by_id = {p["id"]: p for p in body["all_providers"]}
     assert [p["id"] for p in body["all_providers"]] == [
-        "gemini", "openai", "deepseek", "custom"]
+        "gemini", "openai", "openrouter", "deepseek", "custom"]
     assert by_id["gemini"]["configured"] is True
     assert by_id["openai"]["configured"] is False
+    assert by_id["openrouter"]["configured"] is False
     assert by_id["deepseek"]["configured"] is False
     assert by_id["custom"]["configured"] is False
     assert body["default"] == "gemini"

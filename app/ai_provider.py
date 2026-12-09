@@ -13,6 +13,9 @@ Providers
   Bearer header, and the connector's credential is only swapped in as a
   ``?key=`` query param), so the native path is the one that works.
 * ``openai`` — OpenAI chat completions (Bearer). Default ``gpt-4o-mini``.
+* ``openrouter`` — OpenRouter chat completions (Bearer, OpenAI-compatible).
+  Default ``openai/gpt-4o-mini``. Requests carry ``HTTP-Referer`` +
+  ``X-Title`` (Azmoonyar) so OpenRouter can attribute them.
 * ``deepseek`` — DeepSeek chat completions (Bearer). Default
   ``deepseek-chat``.
 * ``custom`` — any OpenAI-compatible endpoint, supplied per job.
@@ -20,7 +23,8 @@ Providers
 Keys
 ----
 Server keys come from environment variables (``GEMINI_API_KEY``,
-``OPENAI_API_KEY``, ``DEEPSEEK_API_KEY``, ``CUSTOM_AI_*``) — or from a
+``OPENAI_API_KEY``, ``OPENROUTER_API_KEY``, ``DEEPSEEK_API_KEY``,
+``CUSTOM_AI_*``) — or from a
 key saved once through the web panel (``save_key``), which lives in a
 ``ai_keys.json`` file on the server (mode 0600, never served, never
 returned by any API, never written to job.json or logs). An env key
@@ -30,9 +34,18 @@ only in memory for that job. The bot never asks for a key (it only
 picks among the server-configured providers).
 
 ``complete()`` is the single entry point: one chat call, JSON output,
-up to 2 retries on 429/503/5xx or network errors (1s, then 3s). Any
-failure raises :class:`AIProviderError`; callers treat that as "no AI
-for this chapter" and the extraction continues without it.
+up to 2 retries on 429/503/5xx or network errors (1s, then 3s) — except
+a 429 that mentions "quota", which fails immediately (a per-day quota
+will not recover in 1-3s). Any failure raises :class:`AIProviderError`;
+callers treat that as "no AI for this chapter" and the extraction
+continues without it.
+
+``complete_with_fallback()`` tries a list of providers in order and
+fails over to the next one when a call fails; when every provider
+fails it raises one :class:`AIProviderError` naming each provider and
+its short failure reason (``all_failed`` is set on that error). The
+Mini App Worker sends such a list with every extractor call
+(``ai_providers`` form field, parsed by :func:`parse_providers_list`).
 """
 
 from __future__ import annotations
@@ -40,6 +53,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 from pathlib import Path
@@ -51,24 +65,35 @@ logger = logging.getLogger("doc_extractor_ai")
 __all__ = [
     "AIProviderError",
     "Provider",
+    "complete",
+    "complete_any",
+    "complete_with_fallback",
     "configured_providers",
     "default_provider",
     "delete_saved_key",
     "list_providers",
     "list_all_providers",
+    "parse_providers_list",
+    "provider_from_spec",
     "resolve_provider",
     "save_key",
     "saved_keys",
-    "complete",
+    "short_reason",
 ]
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 OPENAI_BASE = "https://api.openai.com/v1"
+OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 DEEPSEEK_BASE = "https://api.deepseek.com/v1"
+
+# OpenRouter asks for attribution headers on every request.
+OPENROUTER_REFERER = "https://azmoonyar.bcshopir.ir"
+OPENROUTER_TITLE = "Azmoonyar"
 
 DEFAULT_MODELS = {
     "gemini": "gemini-3-flash-preview",
     "openai": "gpt-4o-mini",
+    "openrouter": "openai/gpt-4o-mini",
     "deepseek": "deepseek-chat",
 }
 
@@ -77,12 +102,14 @@ DEFAULT_MODELS = {
 PRESET_ENDPOINTS = {
     "gemini": (GEMINI_BASE, "gemini"),
     "openai": (OPENAI_BASE, "openai"),
+    "openrouter": (OPENROUTER_BASE, "openai"),
     "deepseek": (DEEPSEEK_BASE, "openai"),
 }
 
 LABELS = {
     "gemini": "جمینای (Gemini)",
     "openai": "OpenAI",
+    "openrouter": "OpenRouter",
     "deepseek": "DeepSeek",
     "custom": "سفارشی — آدرس بیس + کلید + مدل",
 }
@@ -119,7 +146,7 @@ def saved_keys() -> dict:
 def save_key(provider_id: str, api_key: str) -> None:
     """Save one preset provider's key on the server (panel: enter once).
 
-    Only presets (gemini/openai/deepseek) are savable — a custom
+    Only presets (gemini/openai/openrouter/deepseek) are savable — a custom
     provider needs its base URL and model on every extraction. The
     file is written atomically with mode 0600 and is never served.
     Raises ValueError for an unknown provider or an empty key."""
@@ -171,7 +198,15 @@ def delete_saved_key(provider_id: str) -> bool:
 
 
 class AIProviderError(Exception):
-    """The AI call failed (message is safe to log: never holds a key)."""
+    """The AI call failed (message is safe to log: never holds a key).
+
+    ``all_failed`` is set on the error raised by
+    :func:`complete_with_fallback` when every provider in the list
+    failed — question jobs treat that as a hard failure with the
+    (Persian) reason, instead of silently producing zero questions.
+    """
+
+    all_failed: bool = False
 
 
 @dataclass
@@ -223,6 +258,8 @@ def configured_providers() -> list[Provider]:
     for provider in (
         _preset("gemini", "GEMINI_API_KEY", GEMINI_BASE, "gemini"),
         _preset("openai", "OPENAI_API_KEY", OPENAI_BASE, "openai"),
+        _preset("openrouter", "OPENROUTER_API_KEY", OPENROUTER_BASE,
+                "openai"),
         _preset("deepseek", "DEEPSEEK_API_KEY", DEEPSEEK_BASE, "openai"),
         _custom_preset(),
     ):
@@ -252,7 +289,7 @@ def list_all_providers() -> list[dict]:
     configured = {p.id for p in configured_providers()}
     saved = set(saved_keys())
     out = []
-    for provider_id in ("gemini", "openai", "deepseek"):
+    for provider_id in ("gemini", "openai", "openrouter", "deepseek"):
         out.append({"id": provider_id, "label": LABELS[provider_id],
                     "configured": provider_id in configured,
                     "saved": provider_id in saved})
@@ -273,8 +310,8 @@ def resolve_provider(name: str | None,
                      api_key: str | None = None) -> Provider | None:
     """Resolve a per-job provider choice.
 
-    ``name`` is a preset id (``gemini``/``openai``/``deepseek``), ``custom``
-    (needs ``custom`` = {base_url, api_key, model}, in-memory only), or
+    ``name`` is a preset id (``gemini``/``openai``/``openrouter``/
+    ``deepseek``), ``custom`` (needs ``custom`` = {base_url, api_key,
     empty/None for the server default. ``api_key`` is a key typed into
     the web panel for one extraction: for a preset it overrides the
     server key (in-memory only, never stored); without it, the server
@@ -303,6 +340,94 @@ def resolve_provider(name: str | None,
                 return provider
         return None
     return default_provider()
+
+
+def provider_from_spec(spec: dict) -> Provider | None:
+    """Build one Provider from a caller-supplied spec dict.
+
+    ``spec``: {id, type, api_key, base_url, model} — the shape the Mini
+    App Worker sends inside ``ai_providers`` (and /api/ai-test sends
+    for a single provider). ``type`` is gemini|openai|openrouter|
+    deepseek|custom. A preset type uses its preset base URL unless
+    ``base_url`` is supplied; ``custom`` requires a ``base_url``.
+    Returns None when the spec is unusable (unknown type, or no
+    ``api_key``/``model``). Never logs the key."""
+    if not isinstance(spec, dict):
+        return None
+    ptype = str(spec.get("type") or "").strip().lower()
+    api_key = str(spec.get("api_key") or "").strip()
+    model = str(spec.get("model") or "").strip()
+    base_url = str(spec.get("base_url") or "").strip()
+    if not api_key or not model:
+        return None
+    if ptype == "gemini":
+        base, transport = base_url or GEMINI_BASE, "gemini"
+    elif ptype in ("openai", "openrouter", "deepseek"):
+        base, transport = base_url or PRESET_ENDPOINTS[ptype][0], "openai"
+    elif ptype == "custom":
+        if not base_url:
+            return None
+        base, transport = base_url, "openai"
+    else:
+        return None
+    pid = str(spec.get("id") or "").strip() or ptype
+    label = LABELS.get(pid, LABELS.get(ptype, pid))
+    return Provider(id=pid, label=label, transport=transport,
+                    base_url=base.rstrip("/"), api_key=api_key, model=model)
+
+
+def parse_providers_list(raw) -> list[Provider]:
+    """Defensively parse an ``ai_providers`` JSON value into providers.
+
+    Accepts a JSON string (the form field) or an already-decoded list.
+    Bad JSON, a non-list, or wrong entry types yield [] — the caller
+    then falls back to the env-configured default, never crashes.
+    Entries missing ``api_key`` or ``model`` (or with an unknown type)
+    are skipped. Keys are never logged."""
+    if isinstance(raw, str):
+        if not raw.strip():
+            return []
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return []
+    elif isinstance(raw, list):
+        data = raw
+    else:
+        return []
+    if not isinstance(data, list):
+        return []
+    out: list[Provider] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        provider = provider_from_spec(entry)
+        if provider is not None:
+            out.append(provider)
+    return out
+
+
+def short_reason(message: str) -> str:
+    """One short, user-facing reason for an AI failure (Persian where
+    the cause is recognizable, else the raw message, truncated).
+
+    Never returns a key: callers only ever pass error messages here."""
+    msg = re.sub(r"\s+", " ", str(message or "")).strip()
+    low = msg.lower()
+    if "quota" in low or "سهمیه" in msg:
+        return "سهمیه تمام شده است"
+    if "429" in low or "too many requests" in low:
+        return "محدودیت تعداد درخواست (429)"
+    if "401" in low or "unauthenticated" in low \
+            or "invalid api key" in low or "api key not valid" in low \
+            or "incorrect api key" in low:
+        return "کلید نامعتبر است"
+    if "network error" in low or "urlopen error" in low \
+            or "connection" in low or "timed out" in low:
+        return "اتصال به ارائه‌دهنده برقرار نشد"
+    if "overloaded" in low or "503" in low:
+        return "ارائه‌دهنده موقتاً در دسترس نیست"
+    return msg[:120] or "خطای نامشخص"
 
 
 # ---------------------------------------------------------------------------
@@ -399,12 +524,24 @@ def complete(provider: Provider, system: str, user: str,
         payload = _openai_payload(provider, system, user, temperature)
         parse = _openai_parse
         headers = {"Authorization": f"Bearer {provider.api_key}"}
+        if provider.id == "openrouter" \
+                or provider.base_url.rstrip("/") == OPENROUTER_BASE:
+            # OpenRouter attribution headers (no key ever goes here).
+            headers["HTTP-Referer"] = OPENROUTER_REFERER
+            headers["X-Title"] = OPENROUTER_TITLE
     last_exc: Exception | None = None
     for attempt in range(3):
         try:
             return parse(_post_json(url, payload, headers, timeout))
         except Exception as exc:  # noqa: BLE001 - retry policy below
             last_exc = exc
+            if isinstance(exc, _Retryable) and exc.status == 429 \
+                    and "quota" in str(exc).lower():
+                # Fail fast on quota: a per-day quota will not recover
+                # in 1-3s, and retrying it across many calls wastes
+                # minutes. The fallback (if any) tries the next
+                # provider instead.
+                break
             if attempt < 2 and _is_retryable(exc):
                 logger.warning("AI call failed (%s), retry %d/2",
                                provider.id, attempt + 1)
@@ -414,3 +551,56 @@ def complete(provider: Provider, system: str, user: str,
     logger.warning("AI call failed for provider %s: %s",
                    provider.id, last_exc)
     raise AIProviderError(str(last_exc) if last_exc else "AI call failed")
+
+
+def complete_with_fallback(providers: list[Provider], system: str,
+                           user: str, temperature: float = 0.2,
+                           timeout: float = 120.0) -> tuple[str, str]:
+    """Try each provider in order; return (text, used_provider_id).
+
+    A failed provider is skipped and the next one is tried. No sticky
+    state: every call retries the full list in order. When ALL fail,
+    raises AIProviderError (``all_failed`` set) with a clear Persian
+    message naming each provider id and its short failure reason, e.g.
+    «سهمیهٔ همهٔ ارائه‌دهنده‌ها تمام شد: gemini: ...؛ openrouter: ...».
+    """
+    providers = list(providers or [])
+    if not providers:
+        raise AIProviderError("هیچ ارائه‌دهنده‌ای برای هوش مصنوعی در "
+                              "دسترس نیست.")
+    failures: list[tuple[str, str]] = []
+    for provider in providers:
+        try:
+            return complete(provider, system, user,
+                            temperature=temperature, timeout=timeout), \
+                provider.id
+        except AIProviderError as exc:
+            logger.warning("AI fallback: provider %s failed: %s",
+                           provider.id, exc)
+            failures.append((provider.id, short_reason(str(exc))))
+    detail = "؛ ".join(f"{pid}: {reason}" for pid, reason in failures)
+    if all("سهمیه" in reason for _, reason in failures):
+        message = f"سهمیهٔ همهٔ ارائه‌دهنده‌ها تمام شد: {detail}"
+    else:
+        message = (f"همهٔ ارائه‌دهنده‌های هوش مصنوعی ناموفق بودند: "
+                   f"{detail}")
+    err = AIProviderError(message)
+    err.all_failed = True
+    raise err
+
+
+def complete_any(provider_or_list, system: str, user: str,
+                 temperature: float = 0.2, timeout: float = 120.0) -> str:
+    """One chat call through a single Provider or a provider list.
+
+    A list goes through :func:`complete_with_fallback` (failover in
+    order); a single Provider (or None, which raises) goes through
+    :func:`complete`. This is the dispatch every AI call site uses so
+    a per-job provider list works the same as the env default."""
+    if isinstance(provider_or_list, list):
+        text, _ = complete_with_fallback(provider_or_list, system, user,
+                                         temperature=temperature,
+                                         timeout=timeout)
+        return text
+    return complete(provider_or_list, system, user,
+                    temperature=temperature, timeout=timeout)

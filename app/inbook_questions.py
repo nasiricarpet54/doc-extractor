@@ -37,7 +37,8 @@ import logging
 import re
 
 from .ai_generate import parse_json_response
-from .ai_provider import AIProviderError, Provider, complete
+from .ai_provider import (AIProviderError, Provider, complete,
+                          complete_with_fallback)
 from .concepts import _is_chapter_heading, chapter_text, split_chapters
 from .exam_questions import (
     _EXPL_RE,
@@ -58,6 +59,19 @@ from .exam_questions import (
 logger = logging.getLogger(__name__)
 
 __all__ = ["detect_inbook_questions"]
+
+
+def _call_ai(provider_or_list, system: str, user: str) -> str:
+    """One chat call through a single Provider or a provider list.
+
+    A list goes through :func:`complete_with_fallback` (tries each
+    provider in order); a single Provider goes through
+    :func:`complete`. ``complete`` stays module-level so tests can
+    stub it, as they already do."""
+    if isinstance(provider_or_list, list):
+        text, _ = complete_with_fallback(provider_or_list, system, user)
+        return text
+    return complete(provider_or_list, system, user)
 
 _EXERCISE_WORDS = (
     "تمرین", "خودآزمایی", "خودارزیابی", "خودسنجی",
@@ -381,13 +395,15 @@ _BUILD_SYSTEM = (
 )
 
 
-def _derive_correct(provider: Provider, row: dict,
+def _derive_correct(provider: Provider | list[Provider] | None,
+                    row: dict,
                     chapter_excerpt: str) -> dict | None:
     """Which printed option is correct, from the chapter text only.
 
     Returns {"correct_option", "explanation"} or None when the text
     does not determine the answer (the row is then rejected, never
-    guessed)."""
+    guessed). When every provider in a list fails, the all-fail error
+    is re-raised (the job must fail with the Persian reason)."""
     if provider is None:
         return None
     opts = "\n".join(
@@ -404,8 +420,11 @@ def _derive_correct(provider: Provider, row: dict,
         "متن فصل:\n" + chapter_excerpt
     )
     try:
-        data = parse_json_response(complete(provider, _DERIVE_SYSTEM, prompt))
+        data = parse_json_response(_call_ai(provider, _DERIVE_SYSTEM, prompt))
     except (AIProviderError, ValueError, TypeError) as exc:
+        if isinstance(exc, AIProviderError) \
+                and getattr(exc, "all_failed", False):
+            raise
         logger.warning("derive answer failed: %s", exc)
         return None
     if not isinstance(data, dict):
@@ -417,11 +436,13 @@ def _derive_correct(provider: Provider, row: dict,
     return {"correct_option": letter, "explanation": expl}
 
 
-def _build_mcq(provider: Provider, stem: str,
+def _build_mcq(provider: Provider | list[Provider] | None, stem: str,
                chapter_excerpt: str) -> dict | None:
     """Turn an open question into a four-choice item: the correct answer
     is stated in the chapter text, the 3 distractors are drawn from the
-    same chapter's text. Returns the model row or None."""
+    same chapter's text. Returns the model row or None. When every
+    provider in a list fails, the all-fail error is re-raised (the job
+    must fail with the Persian reason)."""
     if provider is None:
         return None
     prompt = (
@@ -437,8 +458,11 @@ def _build_mcq(provider: Provider, stem: str,
         f"سؤال: {stem}\n\nمتن فصل:\n" + chapter_excerpt
     )
     try:
-        data = parse_json_response(complete(provider, _BUILD_SYSTEM, prompt))
+        data = parse_json_response(_call_ai(provider, _BUILD_SYSTEM, prompt))
     except (AIProviderError, ValueError, TypeError) as exc:
+        if isinstance(exc, AIProviderError) \
+                and getattr(exc, "all_failed", False):
+            raise
         logger.warning("build MCQ failed: %s", exc)
         return None
     if not isinstance(data, dict):
@@ -461,13 +485,16 @@ def _build_mcq(provider: Provider, stem: str,
 # --------------------------------------------------------------------------
 
 def detect_inbook_questions(result: dict, grade: str, subject: str,
-                            provider: Provider | None = None) -> dict:
+                            provider: Provider | list[Provider] | None = None) -> dict:
     """Detect the questions printed inside an extracted book.
 
-    Returns the Mini App payload shape (mode "inbook"): questions with
-    grade/subject/chapter/difficulty/correct_option/explanation/
-    image_url/source_page plus answer_source + options_source, rejected
-    rows with numbers + reasons, and counts.
+    ``provider`` is one Provider or a list of Providers (tried in
+    order). Returns the Mini App payload shape (mode "inbook"):
+    questions with grade/subject/chapter/difficulty/correct_option/
+    explanation/image_url/source_page plus answer_source +
+    options_source, rejected rows with numbers + reasons, and counts.
+    Raises AIProviderError / ExamQuestionsError when every provider in
+    a list fails, carrying the Persian all-fail reason.
     """
     grade = (grade or "").strip()
     subject = (subject or "").strip()

@@ -40,7 +40,8 @@ import json
 import logging
 import re
 
-from app.ai_provider import AIProviderError, Provider, complete
+from app.ai_provider import (AIProviderError, Provider, complete,
+                             complete_with_fallback)
 from app.concepts import (
     MAX_CONCEPTS_PER_CHAPTER,
     chapter_page_texts,
@@ -69,6 +70,19 @@ TRANSLATE_SYSTEM = (
     "تو یک مترجم دقیق هستی. متن را وفادارانه و کامل ترجمه کن؛ چیزی اضافه "
     "یا کم نکن، چیزی را خلاصه نکن، و ساختار صفحه‌ها را حفظ کن."
 )
+
+
+def _call_ai(provider_or_list, system: str, user: str) -> str:
+    """One chat call through a single Provider or a provider list.
+
+    A list goes through :func:`complete_with_fallback` (tries each
+    provider in order); a single Provider goes through
+    :func:`complete`. ``complete`` stays module-level so tests can
+    stub it, as they already do."""
+    if isinstance(provider_or_list, list):
+        text, _ = complete_with_fallback(provider_or_list, system, user)
+        return text
+    return complete(provider_or_list, system, user)
 
 
 def parse_json_response(text: str):
@@ -151,11 +165,13 @@ def _validate_concepts(items, chapter: dict, chapter_norm: str,
     return kept
 
 
-def generate_concepts(provider: Provider | None, result: dict,
+def generate_concepts(provider: Provider | list[Provider] | None,
+                      result: dict,
                       chapters: list[dict]) -> dict:
     """Generate concept popups for the book.
 
-    Returns {"concepts": {id: {term, page, explanation, example,
+    ``provider`` is one Provider or a list of Providers (tried in
+    order). Returns {"concepts": {id: {term, page, explanation, example,
     related: [ids], chapter}}, "by_chapter": [{title, start_page,
     concept_ids}]}. Empty (no concepts) when there is no provider or
     every call fails — the book then renders plain."""
@@ -172,7 +188,7 @@ def generate_concepts(provider: Provider | None, result: dict,
         candidates = extract_candidates(result, chapter)
         prompt = _concept_prompt(book_title, chapter, text, candidates)
         try:
-            raw = complete(provider, CONCEPT_SYSTEM, prompt)
+            raw = _call_ai(provider, CONCEPT_SYSTEM, prompt)
         except AIProviderError as exc:
             logger.warning("concepts: chapter %s failed: %s",
                            chapter["index"], exc)
@@ -290,13 +306,15 @@ def _validate_key_points(parsed, chapter_norm: str, chapter_words: set[str],
     return {"points": points, "important_sentences": sentences}
 
 
-def generate_key_points(provider: Provider | None, result: dict,
+def generate_key_points(provider: Provider | list[Provider] | None,
+                        result: dict,
                         chapters: list[dict]) -> dict:
     """Key points + important sentences per chapter (one AI call each).
 
-    Returns {"chapters": [{chapter, start_page, end_page, points: [],
-    important_sentences: [{sentence, page}]}]}. Empty when there is no
-    provider or every call fails — the caller falls back to
+    ``provider`` is one Provider or a list of Providers (tried in
+    order). Returns {"chapters": [{chapter, start_page, end_page,
+    points: [], important_sentences: [{sentence, page}]}]}. Empty when
+    there is no provider or every call fails — the caller falls back to
     deterministic sentences from the book text (verbatim, never
     invented)."""
     out = {"chapters": []}
@@ -313,7 +331,7 @@ def generate_key_points(provider: Provider | None, result: dict,
                       for p, t in chapter_page_texts(result, chapter).items()}
         prompt = _key_points_prompt(book_title, chapter, text)
         try:
-            raw = complete(provider, CONCEPT_SYSTEM, prompt)
+            raw = _call_ai(provider, CONCEPT_SYSTEM, prompt)
         except AIProviderError as exc:
             logger.warning("key points: chapter %s failed: %s",
                            chapter["index"], exc)
@@ -349,15 +367,18 @@ def _translate_prompt(target_name: str, pages: dict[int, str]) -> str:
     )
 
 
-def translate_book(provider: Provider | None, result: dict,
+def translate_book(provider: Provider | list[Provider] | None,
+                   result: dict,
                    chapters: list[dict],
                    target_lang: str) -> dict:
     """Translate the book's text, per chapter.
 
-    Returns {"lang": target_lang, "pages": {page_no: translated_text}}.
-    Pages missing from a chapter's output keep the original text, so
-    the translated view is never half-empty. Empty when there is no
-    provider, the language is unknown, or every call fails."""
+    ``provider`` is one Provider or a list of Providers (tried in
+    order). Returns {"lang": target_lang, "pages": {page_no:
+    translated_text}}. Pages missing from a chapter's output keep the
+    original text, so the translated view is never half-empty. Empty
+    when there is no provider, the language is unknown, or every call
+    fails."""
     out: dict = {"lang": target_lang, "pages": {}}
     if provider is None or target_lang not in LANG_NAMES or not chapters:
         return out
@@ -368,7 +389,7 @@ def translate_book(provider: Provider | None, result: dict,
             continue
         prompt = _translate_prompt(target_name, pages)
         try:
-            raw = complete(provider, TRANSLATE_SYSTEM, prompt)
+            raw = _call_ai(provider, TRANSLATE_SYSTEM, prompt)
         except AIProviderError as exc:
             logger.warning("translate: chapter %s failed: %s",
                            chapter["index"], exc)

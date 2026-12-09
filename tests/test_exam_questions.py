@@ -362,3 +362,231 @@ def test_endpoint_rejects_bad_mode(isolated_jobs):
         assert r.status_code == 400
         r = client.get("/api/jobs/nope/exam-questions")
         assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Provider lists (0.15.0 AI providers): dispatch, failover, all-fail
+# ---------------------------------------------------------------------------
+
+def _book_result():
+    return {"filename": "book.docx", "pages": [
+        {"page": 1, "blocks": [
+            {"type": "heading", "text": "فصل ۱: بهداشت فردی"},
+            {"type": "text", "text": "بهداشت فردی یعنی رعایت نظافت بدن، شست‌وشوی منظم دست‌ها و تغذیهٔ سالم. " * 20},
+        ]}]}
+
+
+def _mcq_json():
+    return json.dumps([{
+        "q_type": "MCQ", "difficulty": "EASY",
+        "question_text": "بهداشت فردی یعنی چه؟",
+        "options": ["نظافت بدن", "خواب زیاد", "غذای چرب", "هیچ‌کدام"],
+        "correct_option": "1", "explanation": "بهداشت فردی یعنی نظافت بدن.",
+        "needs_image": False, "image_prompt": ""}], ensure_ascii=False)
+
+
+def test_call_ai_dispatches_list_via_fallback(monkeypatch):
+    """_call_ai with a list goes through complete_with_fallback; with a
+    single provider it goes through complete."""
+    import app.exam_questions as eq
+    from app.ai_provider import AIProviderError, Provider
+
+    seen = {}
+
+    def fake_fallback(providers, system, user, temperature=0.2, timeout=120.0):
+        seen["fallback"] = [p.id for p in providers]
+        return "via-fallback", "openrouter"
+
+    def fake_complete(provider, system, user, temperature=0.2, timeout=120.0):
+        seen["complete"] = provider.id
+        return "via-complete"
+
+    monkeypatch.setattr(eq, "complete_with_fallback", fake_fallback)
+    monkeypatch.setattr(eq, "complete", fake_complete)
+    p1 = Provider(id="gemini", label="g", transport="gemini",
+                  base_url="https://x", api_key="sk-test-1", model="m")
+    p2 = Provider(id="openrouter", label="o", transport="openai",
+                  base_url="https://y", api_key="sk-test-2", model="m")
+    assert eq._call_ai([p1, p2], "s", "u") == "via-fallback"
+    assert seen["fallback"] == ["gemini", "openrouter"]
+    assert eq._call_ai(p1, "s", "u") == "via-complete"
+    assert seen["complete"] == "gemini"
+
+
+def test_build_generate_all_providers_fail_raises(monkeypatch):
+    """Generate mode with an all-failing provider list raises
+    ExamQuestionsError naming every provider (the job must fail with
+    the Persian reason, not return zero questions as 'done')."""
+    import app.exam_questions as eq
+    from app.ai_provider import AIProviderError, Provider
+
+    def fake_fallback(providers, system, user, temperature=0.2, timeout=120.0):
+        err = AIProviderError(
+            "سهمیهٔ همهٔ ارائه‌دهنده‌ها تمام شد: gemini: سهمیه تمام شده "
+            "است؛ openrouter: سهمیه تمام شده است")
+        err.all_failed = True
+        raise err
+
+    monkeypatch.setattr(eq, "complete_with_fallback", fake_fallback)
+    providers = [
+        Provider(id="gemini", label="g", transport="gemini",
+                 base_url="https://x", api_key="sk-test-1", model="m"),
+        Provider(id="openrouter", label="o", transport="openai",
+                 base_url="https://y", api_key="sk-test-2", model="m"),
+    ]
+    with pytest.raises(eq.ExamQuestionsError) as excinfo:
+        build_exam_questions(_book_result(),
+                             {"mode": "generate", "grade": "—",
+                              "subject": "ناخن", "count": 2},
+                             providers)
+    msg = str(excinfo.value)
+    assert "gemini" in msg and "openrouter" in msg
+    assert "سهمیه" in msg
+    assert "sk-test-1" not in msg and "sk-test-2" not in msg
+
+
+def test_build_generate_list_fallback_success(monkeypatch):
+    """A list whose first provider fails and second succeeds still
+    builds questions (failover inside one call)."""
+    import app.exam_questions as eq
+    from app.ai_provider import Provider
+
+    calls = []
+
+    def fake_fallback(providers, system, user, temperature=0.2, timeout=120.0):
+        calls.append([p.id for p in providers])
+        return _mcq_json(), "openrouter"
+
+    monkeypatch.setattr(eq, "complete_with_fallback", fake_fallback)
+    providers = [
+        Provider(id="gemini", label="g", transport="gemini",
+                 base_url="https://x", api_key="sk-test-1", model="m"),
+        Provider(id="openrouter", label="o", transport="openai",
+                 base_url="https://y", api_key="sk-test-2", model="m"),
+    ]
+    out = build_exam_questions(_book_result(),
+                               {"mode": "generate", "grade": "—",
+                                "subject": "ناخن", "chapter": "فصل ۱",
+                                "count": 1},
+                               providers)
+    assert out["counts"]["accepted"] == 1
+    assert calls == [["gemini", "openrouter"]]
+
+
+def _wait_status(client, job_id, timeout=60):
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = client.get(f"/api/jobs/{job_id}").json()
+        if s["status"] in ("done", "error"):
+            return s
+        time.sleep(0.3)
+    raise AssertionError(f"job {job_id} timed out")
+
+
+def test_endpoint_ai_providers_all_fail_is_job_error(isolated_jobs, monkeypatch):
+    """POST /api/exam-questions with an ai_providers list whose every
+    provider fails: the job ends 'error' and job.error names the
+    providers in Persian (the Mini App panel shows it). Uses the book
+    path (source_job_id): the file-upload path is an extraction job,
+    whose exam failure is recorded on the summary instead."""
+    import app.exam_questions as eq
+    from app.ai_provider import AIProviderError
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    def fake_fallback(providers, system, user, temperature=0.2, timeout=120.0):
+        err = AIProviderError(
+            "سهمیهٔ همهٔ ارائه‌دهنده‌ها تمام شد: gemini: سهمیه تمام شده "
+            "است؛ openrouter: سهمیه تمام شده است")
+        err.all_failed = True
+        raise err
+
+    monkeypatch.setattr(eq, "complete_with_fallback", fake_fallback)
+    providers_json = json.dumps([
+        {"id": "gemini", "type": "gemini", "api_key": "sk-test-1",
+         "model": "gemini-3-flash-preview"},
+        {"id": "openrouter", "type": "openrouter", "api_key": "sk-test-2",
+         "model": "openai/gpt-4o-mini"},
+    ])
+    with TestClient(app) as client:
+        r = client.post("/api/extract",
+                        files={"file": ("book.txt",
+                                        ("بهداشت فردی یعنی رعایت نظافت بدن. " * 40).encode("utf-8"),
+                                        "text/plain")})
+        assert r.status_code == 200, r.text
+        src_id = r.json()["job_id"]
+        _wait_done(client, src_id)
+        r = client.post("/api/exam-questions",
+                        data={"mode": "generate", "source_job_id": src_id,
+                              "grade": "—", "subject": "ناخن",
+                              "chapter": "فصل ۱", "count": 2,
+                              "ai_providers": providers_json})
+        assert r.status_code == 200, r.text
+        job_id = r.json()["job_id"]
+        status = _wait_status(client, job_id)
+        assert status["status"] == "error", status
+        assert "gemini" in status["error"]
+        assert "openrouter" in status["error"]
+        assert "سهمیه" in status["error"]
+        assert "sk-test-1" not in status["error"]
+        assert "sk-test-2" not in status["error"]
+        summary = status.get("exam_questions") or {}
+        assert summary.get("status") == "error"
+        assert "gemini" in (summary.get("error") or "")
+
+
+def test_endpoint_ai_providers_bad_json_falls_back(isolated_jobs):
+    """A malformed ai_providers value never crashes the job: it falls
+    back to the env default (here: no provider -> plain extraction)."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        r = client.post("/api/extract",
+                        data={"ai_providers": "not json{{",
+                              "interactive": "false"},
+                        files={"file": ("book.txt", b"hello book",
+                                        "text/plain")})
+        assert r.status_code == 200, r.text
+        job_id = r.json()["job_id"]
+        status = _wait_done(client, job_id)
+        assert status["status"] == "done"
+
+
+def test_endpoint_ai_test_success_and_failure(isolated_jobs, monkeypatch):
+    """POST /api/ai-test always returns HTTP 200 JSON and never echoes
+    the key."""
+    import app.main as main_mod
+    from app.ai_provider import AIProviderError
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(main_mod, "complete", lambda *a, **k: "OK")
+        r = client.post("/api/ai-test",
+                        data={"type": "gemini", "api_key": "sk-test-xxxx",
+                              "model": "gemini-3-flash-preview"})
+        assert r.status_code == 200
+        assert r.json() == {"ok": True, "provider": "gemini"}
+        assert "sk-test-xxxx" not in r.text
+
+        def fake_fail(*a, **k):
+            raise AIProviderError("Quota exceeded for quota metric")
+
+        monkeypatch.setattr(main_mod, "complete", fake_fail)
+        r = client.post("/api/ai-test",
+                        data={"type": "openrouter", "api_key": "sk-test-xxxx",
+                              "model": "openai/gpt-4o-mini"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is False
+        assert "سهمیه" in body["error"]
+        assert "sk-test-xxxx" not in r.text
+
+        # incomplete spec -> ok False, still HTTP 200
+        r = client.post("/api/ai-test",
+                        data={"type": "custom", "api_key": "sk-test-xxxx",
+                              "model": "m"})
+        assert r.status_code == 200
+        assert r.json()["ok"] is False

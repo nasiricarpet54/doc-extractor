@@ -20,14 +20,18 @@ from app.ai_provider import (
     AIProviderError,
     Provider,
     complete,
+    complete_with_fallback,
     configured_providers,
     default_provider,
     delete_saved_key,
     list_all_providers,
     list_providers,
+    parse_providers_list,
+    provider_from_spec,
     resolve_provider,
     save_key,
     saved_keys,
+    short_reason,
 )
 
 
@@ -54,10 +58,11 @@ def _gemini_ok(text: str):
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for key in ("GEMINI_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY",
+    for key in ("GEMINI_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY",
+                "DEEPSEEK_API_KEY",
                 "CUSTOM_AI_BASE_URL", "CUSTOM_AI_API_KEY",
                 "CUSTOM_AI_MODEL", "GEMINI_MODEL", "OPENAI_MODEL",
-                "DEEPSEEK_MODEL"):
+                "OPENROUTER_MODEL", "DEEPSEEK_MODEL"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -82,12 +87,13 @@ def test_gemini_preset_from_env(monkeypatch):
 def test_all_presets_in_order(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "k-ds")
     monkeypatch.setenv("OPENAI_API_KEY", "k-oai")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k-or")
     monkeypatch.setenv("GEMINI_API_KEY", "k-g")
     monkeypatch.setenv("CUSTOM_AI_BASE_URL", "https://x.example/v1")
     monkeypatch.setenv("CUSTOM_AI_API_KEY", "k-c")
     monkeypatch.setenv("CUSTOM_AI_MODEL", "my-model")
     ids = [p.id for p in configured_providers()]
-    assert ids == ["gemini", "openai", "deepseek", "custom"]
+    assert ids == ["gemini", "openai", "openrouter", "deepseek", "custom"]
     assert default_provider().id == "gemini"
 
 
@@ -127,11 +133,12 @@ def test_resolve_preset_key_overrides_server_key(monkeypatch):
 def test_list_all_providers_marks_configured(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k-g")
     listed = list_all_providers()
-    assert [p["id"] for p in listed] == ["gemini", "openai", "deepseek",
-                                         "custom"]
+    assert [p["id"] for p in listed] == ["gemini", "openai", "openrouter",
+                                         "deepseek", "custom"]
     by_id = {p["id"]: p for p in listed}
     assert by_id["gemini"]["configured"] is True
     assert by_id["openai"]["configured"] is False
+    assert by_id["openrouter"]["configured"] is False
     assert by_id["deepseek"]["configured"] is False
     assert by_id["custom"]["configured"] is False
 
@@ -277,3 +284,284 @@ def test_bad_payload_raises(monkeypatch):
                       return_value=_resp({"nope": 1})):
         with pytest.raises(AIProviderError):
             complete(p, "s", "u")
+
+
+# ---------------------------------------------------------------------------
+# OpenRouter preset (0.15.0 AI providers)
+# ---------------------------------------------------------------------------
+
+def test_openrouter_preset_from_env(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-xxxx")
+    providers = configured_providers()
+    assert [p.id for p in providers] == ["openrouter"]
+    p = providers[0]
+    assert p.transport == "openai"
+    assert p.base_url == "https://openrouter.ai/api/v1"
+    assert p.model == "openai/gpt-4o-mini"
+    assert p.label == "OpenRouter"
+    assert "sk-test-xxxx" not in repr(p)
+
+
+def test_openrouter_request_headers(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-xxxx")
+    p = configured_providers()[0]
+    seen = {}
+
+    def fake_open(request, timeout=None):
+        seen["url"] = request.full_url
+        seen["headers"] = {k.lower(): v for k, v in request.header_items()}
+        seen["body"] = json.loads(request.data.decode("utf-8"))
+        return _openai_ok('{"ok": true}')
+
+    with patch.object(ai_provider, "urlopen", fake_open):
+        assert complete(p, "SYS", "USER") == '{"ok": true}'
+    assert seen["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert seen["headers"]["authorization"] == "Bearer sk-test-xxxx"
+    assert seen["headers"]["http-referer"] == "https://azmoonyar.bcshopir.ir"
+    assert seen["headers"]["x-title"] == "Azmoonyar"
+    assert seen["body"]["model"] == "openai/gpt-4o-mini"
+
+
+def test_openrouter_headers_for_base_url_match(monkeypatch):
+    """A provider built from a spec with the OpenRouter base (any id)
+    still gets the attribution headers."""
+    p = provider_from_spec({"id": "or-1", "type": "openrouter",
+                            "api_key": "sk-test-xxxx",
+                            "model": "openai/gpt-4o-mini"})
+    assert p is not None and p.base_url == "https://openrouter.ai/api/v1"
+    seen = {}
+
+    def fake_open(request, timeout=None):
+        seen["headers"] = {k.lower(): v for k, v in request.header_items()}
+        return _openai_ok('{"ok": true}')
+
+    with patch.object(ai_provider, "urlopen", fake_open):
+        complete(p, "s", "u")
+    assert seen["headers"]["http-referer"] == "https://azmoonyar.bcshopir.ir"
+    assert seen["headers"]["x-title"] == "Azmoonyar"
+
+
+def test_openai_has_no_openrouter_headers(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-xxxx")
+    p = configured_providers()[0]
+    seen = {}
+
+    def fake_open(request, timeout=None):
+        seen["headers"] = {k.lower(): v for k, v in request.header_items()}
+        return _openai_ok('{"ok": true}')
+
+    with patch.object(ai_provider, "urlopen", fake_open):
+        complete(p, "s", "u")
+    assert "http-referer" not in seen["headers"]
+    assert "x-title" not in seen["headers"]
+
+
+def test_quota_429_fails_fast_without_retry(monkeypatch):
+    """A 429 that mentions quota is NOT retried (a per-day quota will
+    not recover in 1-3s)."""
+    monkeypatch.setenv("GEMINI_API_KEY", "sk-test-xxxx")
+    p = configured_providers()[0]
+    calls = []
+
+    def fake_open(request, timeout=None):
+        calls.append(1)
+        raise urllib.error.HTTPError(
+            "http://x", 429, "too many", {},
+            io.BytesIO(b'{"error": {"message": "Quota exceeded for quota metric"}}'))
+
+    with patch.object(ai_provider, "urlopen", fake_open), \
+            patch.object(ai_provider.time, "sleep") as sleep:
+        with pytest.raises(AIProviderError):
+            complete(p, "s", "u")
+    assert len(calls) == 1
+    assert sleep.call_count == 0
+
+
+def test_non_quota_429_still_retries(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-xxxx")
+    p = configured_providers()[0]
+    calls = []
+
+    def fake_open(request, timeout=None):
+        calls.append(1)
+        raise urllib.error.HTTPError(
+            "http://x", 429, "too many", {},
+            io.BytesIO(b'{"error": {"message": "Rate limit exceeded, try again"}}'))
+
+    with patch.object(ai_provider, "urlopen", fake_open), \
+            patch.object(ai_provider.time, "sleep"):
+        with pytest.raises(AIProviderError):
+            complete(p, "s", "u")
+    assert len(calls) == 3
+
+
+# ---------------------------------------------------------------------------
+# provider_from_spec / parse_providers_list
+# ---------------------------------------------------------------------------
+
+def test_provider_from_spec_presets():
+    p = provider_from_spec({"id": "gemini", "type": "gemini",
+                            "api_key": "sk-test-xxxx",
+                            "model": "gemini-3-flash-preview"})
+    assert p is not None and p.id == "gemini"
+    assert p.transport == "gemini"
+    assert p.base_url == "https://generativelanguage.googleapis.com/v1beta"
+
+    p = provider_from_spec({"id": "openrouter", "type": "openrouter",
+                            "api_key": "sk-test-xxxx",
+                            "model": "openai/gpt-4o-mini"})
+    assert p is not None and p.transport == "openai"
+    assert p.base_url == "https://openrouter.ai/api/v1"
+
+    # a supplied base_url wins over the preset base
+    p = provider_from_spec({"id": "deepseek", "type": "deepseek",
+                            "api_key": "sk-test-xxxx",
+                            "base_url": "https://proxy.example/v1",
+                            "model": "deepseek-chat"})
+    assert p is not None and p.base_url == "https://proxy.example/v1"
+
+
+def test_provider_from_spec_custom_and_rejects():
+    p = provider_from_spec({"id": "c1", "type": "custom",
+                            "api_key": "sk-test-xxxx",
+                            "base_url": "https://x.example/v1",
+                            "model": "m"})
+    assert p is not None and p.id == "c1" and p.transport == "openai"
+    # custom without a base_url is unusable
+    assert provider_from_spec({"id": "c1", "type": "custom",
+                               "api_key": "sk-test-xxxx",
+                               "model": "m"}) is None
+    # missing key / model -> None
+    assert provider_from_spec({"id": "g", "type": "gemini",
+                               "model": "m"}) is None
+    assert provider_from_spec({"id": "g", "type": "gemini",
+                               "api_key": "sk-test-xxxx"}) is None
+    # unknown type -> None
+    assert provider_from_spec({"id": "x", "type": "anthropic",
+                               "api_key": "sk-test-xxxx",
+                               "model": "m"}) is None
+    assert provider_from_spec(None) is None
+    assert provider_from_spec("not-a-dict") is None
+
+
+def test_parse_providers_list_valid():
+    raw = json.dumps([
+        {"id": "gemini", "type": "gemini", "api_key": "sk-test-1",
+         "model": "gemini-3-flash-preview"},
+        {"id": "openrouter", "type": "openrouter", "api_key": "sk-test-2",
+         "model": "openai/gpt-4o-mini"},
+        {"id": "c1", "type": "custom", "api_key": "sk-test-3",
+         "base_url": "https://x.example/v1", "model": "m"},
+    ])
+    providers = parse_providers_list(raw)
+    assert [p.id for p in providers] == ["gemini", "openrouter", "c1"]
+    assert providers[0].transport == "gemini"
+    assert providers[1].base_url == "https://openrouter.ai/api/v1"
+    assert providers[2].base_url == "https://x.example/v1"
+    # an already-decoded list works too
+    assert [p.id for p in parse_providers_list(json.loads(raw))] == \
+        ["gemini", "openrouter", "c1"]
+
+
+def test_parse_providers_list_bad_input():
+    assert parse_providers_list("not json{{") == []
+    assert parse_providers_list("") == []
+    assert parse_providers_list(None) == []
+    assert parse_providers_list('{"id": "gemini"}') == []  # not a list
+    assert parse_providers_list(42) == []
+    # entries missing key/model are skipped, the good one survives
+    raw = json.dumps([
+        {"id": "bad", "type": "gemini", "model": "m"},
+        {"id": "bad2", "type": "openai", "api_key": "sk-test-2"},
+        {"id": "nope", "type": "unknown", "api_key": "sk-test-3",
+         "model": "m"},
+        "not-a-dict",
+        {"id": "good", "type": "openai", "api_key": "sk-test-4",
+         "model": "gpt-4o-mini"},
+    ])
+    assert [p.id for p in parse_providers_list(raw)] == ["good"]
+
+
+def test_short_reason_quota_and_key():
+    assert short_reason("Quota exceeded for quota metric") == \
+        "سهمیه تمام شده است"
+    assert short_reason("API key not valid. Please pass a valid API key.") == \
+        "کلید نامعتبر است"
+    assert short_reason("network error: boom") == \
+        "اتصال به ارائه‌دهنده برقرار نشد"
+    assert "boom" in short_reason("some other failure: boom")
+
+
+# ---------------------------------------------------------------------------
+# complete_with_fallback
+# ---------------------------------------------------------------------------
+
+def _fake_provider(pid, transport="openai"):
+    return Provider(id=pid, label=pid, transport=transport,
+                    base_url="https://x.example/v1",
+                    api_key="sk-test-xxxx", model="m")
+
+
+def test_fallback_tries_next_on_429(monkeypatch):
+    providers = [_fake_provider("gemini"), _fake_provider("openrouter")]
+    calls = []
+
+    def fake_complete(provider, system, user, temperature=0.2, timeout=120.0):
+        calls.append(provider.id)
+        if provider.id == "gemini":
+            raise AIProviderError("Quota exceeded for quota metric")
+        return '{"ok": true}'
+
+    with patch.object(ai_provider, "complete", fake_complete):
+        text, used = complete_with_fallback(providers, "s", "u")
+    assert text == '{"ok": true}'
+    assert used == "openrouter"
+    assert calls == ["gemini", "openrouter"]
+
+
+def test_fallback_first_success_wins(monkeypatch):
+    providers = [_fake_provider("gemini"), _fake_provider("openrouter")]
+    with patch.object(ai_provider, "complete",
+                      return_value="first") as fake:
+        text, used = complete_with_fallback(providers, "s", "u")
+    assert (text, used) == ("first", "gemini")
+    assert fake.call_count == 1
+
+
+def test_fallback_all_fail_names_every_provider():
+    providers = [_fake_provider("gemini"),
+                 _fake_provider("openrouter"),
+                 _fake_provider("deepseek")]
+
+    def fake_complete(provider, system, user, temperature=0.2, timeout=120.0):
+        raise AIProviderError("Quota exceeded for quota metric")
+
+    with patch.object(ai_provider, "complete", fake_complete):
+        with pytest.raises(AIProviderError) as excinfo:
+            complete_with_fallback(providers, "s", "u")
+    msg = str(excinfo.value)
+    assert excinfo.value.all_failed is True
+    assert "gemini" in msg and "openrouter" in msg and "deepseek" in msg
+    assert "سهمیه" in msg
+    assert "sk-test-xxxx" not in msg
+
+
+def test_fallback_all_fail_mixed_reasons():
+    providers = [_fake_provider("gemini"), _fake_provider("openrouter")]
+
+    def fake_complete(provider, system, user, temperature=0.2, timeout=120.0):
+        if provider.id == "gemini":
+            raise AIProviderError("Quota exceeded")
+        raise AIProviderError("network error: down")
+
+    with patch.object(ai_provider, "complete", fake_complete):
+        with pytest.raises(AIProviderError) as excinfo:
+            complete_with_fallback(providers, "s", "u")
+    msg = str(excinfo.value)
+    assert "gemini" in msg and "openrouter" in msg
+    assert "سهمیه" in msg  # the gemini reason survives per-provider
+
+
+def test_fallback_empty_list_raises():
+    with pytest.raises(AIProviderError):
+        complete_with_fallback([], "s", "u")
