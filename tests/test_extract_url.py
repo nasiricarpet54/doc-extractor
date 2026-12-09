@@ -308,3 +308,125 @@ def test_url_https_download_works(monkeypatch, https_server, tmp_path, client):
     result = client.get(f"/api/jobs/{job_id}/result").json()
     assert result["stats"]["pages"] == 2
     assert FA_TITLE in _all_text(result)
+
+
+# Phase 0.17.1 (Azmoonyar "download from link"): an exam-questions spec
+# rides on the link job, and /api/validate-url checks a link without
+# downloading it (the Mini App Worker uses it before its own .xlsx
+# download, since a Worker cannot resolve DNS).
+
+
+def test_extract_url_with_exam_spec(client, server_url, monkeypatch,
+                                    tmp_path):
+    # The spec is stored on the job (the endpoint is called directly,
+    # like the slow-host test, so no download runs here).
+    import app.main as main_mod
+    from fastapi import BackgroundTasks
+
+    monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(main_mod, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(main_mod, "BASE_DIR", tmp_path)
+
+    async def _call():
+        return await main_mod.extract_url_endpoint(
+            main_mod.UrlRequest(url=server_url + "/sample_fa.pdf",
+                                grade="آرایشگری", subject="ناخن",
+                                exam_mode="extract", exam_count=12,
+                                exam_chapter="فصل ۱",
+                                exam_key_text="1-ب 2-الف"),
+            BackgroundTasks())
+
+    res = asyncio.run(_call())
+    job_id = res["job_id"]
+    try:
+        spec = main_mod.jobs[job_id]["exam_questions_spec"]
+        assert spec is not None
+        assert spec["mode"] == "extract"
+        assert spec["count"] == 12
+        assert spec["grade"] == "آرایشگری"
+        assert spec["subject"] == "ناخن"
+        assert spec["chapter"] == "فصل ۱"
+        assert spec["key"] == {1: "B", 2: "A"}  # parse_key_text normalizes Persian letters to Latin
+    finally:
+        main_mod.jobs.clear()
+
+
+def test_extract_url_without_exam_mode_has_no_spec(monkeypatch, tmp_path):
+    import app.main as main_mod
+    from fastapi import BackgroundTasks
+
+    monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(main_mod, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(main_mod, "BASE_DIR", tmp_path)
+
+    async def _call():
+        return await main_mod.extract_url_endpoint(
+            main_mod.UrlRequest(url="http://127.0.0.1:9/sample_fa.pdf"),
+            BackgroundTasks())
+
+    res = asyncio.run(_call())
+    try:
+        assert main_mod.jobs[res["job_id"]]["exam_questions_spec"] is None
+    finally:
+        main_mod.jobs.clear()
+
+
+def test_extract_url_rejects_bad_exam_mode(monkeypatch, tmp_path):
+    import app.main as main_mod
+    from fastapi import BackgroundTasks
+    from fastapi.exceptions import HTTPException
+
+    monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir()
+    monkeypatch.setattr(main_mod, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(main_mod, "BASE_DIR", tmp_path)
+
+    async def _call():
+        return await main_mod.extract_url_endpoint(
+            main_mod.UrlRequest(url="http://127.0.0.1:9/x.pdf",
+                                exam_mode="bogus"),
+            BackgroundTasks())
+
+    with pytest.raises(HTTPException) as ei:
+        asyncio.run(_call())
+    assert ei.value.status_code == 400
+    main_mod.jobs.clear()
+
+
+def test_validate_url_ok_with_private_hatch(client, server_url, monkeypatch):
+    monkeypatch.setenv("DOC_EXTRACTOR_ALLOW_PRIVATE_HOSTS", "1")
+    r = client.post("/api/validate-url",
+                    json={"url": server_url + "/sample_fa.pdf"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True}
+
+
+def test_validate_url_rejects_loopback_without_hatch(client):
+    r = client.post("/api/validate-url",
+                    json={"url": "http://127.0.0.1/sample_fa.pdf"})
+    assert r.status_code == 400
+    assert "داخلی" in r.json()["detail"] or "خصوصی" in r.json()["detail"]
+
+
+def test_validate_url_rejects_bad_scheme(client):
+    r = client.post("/api/validate-url",
+                    json={"url": "ftp://example.com/x.pdf"})
+    assert r.status_code == 400
+    assert "http" in r.json()["detail"]
+
+
+def test_validate_url_rejects_unresolvable_host(client):
+    r = client.post("/api/validate-url",
+                    json={"url": "http://nonexistent.invalid/x.pdf"})
+    assert r.status_code == 400
+
+
+def test_validate_url_rejects_credentials(client):
+    r = client.post("/api/validate-url",
+                    json={"url": "https://user:pass@example.com/x.pdf"})
+    assert r.status_code == 400

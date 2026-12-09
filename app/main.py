@@ -28,6 +28,7 @@ import csv
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -52,7 +53,8 @@ from app.ai_provider import (AIProviderError, complete,
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.exam_questions import (ExamQuestionsError, build_exam_questions,
-                                parse_key_text, wrap_image_to_pdf)
+                                descriptive_to_mcq, parse_key_text,
+                                wrap_image_to_pdf)
 from app.excel_questions import (ExcelQuestionsError,
                                  parse_excel_questions)
 from app.inbook_questions import detect_inbook_questions
@@ -854,6 +856,21 @@ class UrlRequest(BaseModel):
     translate: bool = False
     translate_lang: str = "fa"
     send_to_telegram: bool = True
+    # Phase 0.17.1 (Azmoonyar "download from link"): when exam_mode is
+    # "generate" or "extract", the downloaded document also runs the
+    # exam-questions step (same spec as /api/exam-questions) and the
+    # job carries exam-questions.json — the Mini App imports it
+    # exactly like a file upload. Empty exam_mode = plain extraction.
+    exam_mode: str = ""
+    exam_count: int = 8
+    exam_chapter: str = ""
+    exam_chapter_filter: str = ""
+    exam_difficulty: str = ""
+    exam_key_text: str = ""
+
+
+class ValidateUrlRequest(BaseModel):
+    url: str
 
 
 def _require_exam_fields(save_to_exam: bool, grade: str, subject: str):
@@ -1139,11 +1156,15 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                     custom_provider: dict | None,
                     preset_api_key: str | None,
                     ai_providers: list | None = None,
-                    send_to_telegram: bool = True) -> str:
+                    send_to_telegram: bool = True,
+                    exam_questions_spec: dict | None = None) -> str:
     """Create a link job (status "downloading") and start its download.
 
     Mirrors _start_job's registry entry; the filename is a placeholder
-    from the URL until the download names the real file."""
+    from the URL until the download names the real file. When an
+    exam_questions_spec is given, the extraction step also builds
+    exam-questions.json from the downloaded document (same as a file
+    upload with that spec)."""
     job_id = uuid.uuid4().hex[:12]
     d = _job_dir(job_id)
     d.mkdir(parents=True, exist_ok=True)
@@ -1159,7 +1180,8 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                         "ai_provider": ai_provider,
                         "translate": translate,
                         "translate_lang": translate_lang,
-                        "send_to_telegram": send_to_telegram}
+                        "send_to_telegram": send_to_telegram,
+                        "exam_questions_spec": exam_questions_spec}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_url_extraction, job_id, url,
                               custom_provider, preset_api_key, ai_providers)
@@ -1186,6 +1208,26 @@ async def extract_url_endpoint(payload: UrlRequest,
         raise HTTPException(400, str(exc)) from None
     if payload.translate_lang not in LANG_NAMES:
         payload.translate_lang = "fa"
+    # Phase 0.17.1 — an exam-questions spec rides on the link job
+    # (same fields as /api/exam-questions): the downloaded document
+    # also builds exam-questions.json, so the Mini App imports a link
+    # exactly like a file upload. .xlsx has no extraction step, so it
+    # is not covered here — the Mini App downloads it itself.
+    exam_spec = None
+    exam_mode = (payload.exam_mode or "").strip().lower()
+    if exam_mode:
+        if exam_mode not in ("generate", "extract"):
+            raise HTTPException(400, "exam_mode must be generate or extract")
+        key_map = parse_key_text(payload.exam_key_text or "")
+        exam_spec = {"mode": exam_mode,
+                     "grade": payload.grade.strip(),
+                     "subject": payload.subject.strip(),
+                     "chapter": payload.exam_chapter.strip(),
+                     "chapter_filter": payload.exam_chapter_filter.strip(),
+                     "count": max(1, min(int(payload.exam_count or 8), 40)),
+                     "difficulty": payload.exam_difficulty.strip().lower(),
+                     "key_text": payload.exam_key_text or "",
+                     "key": key_map, "source_job_id": None}
     # same one-off keys as the upload flow (in-memory only)
     custom_provider = None
     preset_api_key = None
@@ -1209,8 +1251,26 @@ async def extract_url_endpoint(payload: UrlRequest,
                              custom_provider=custom_provider,
                              preset_api_key=preset_api_key,
                              ai_providers=providers,
-                             send_to_telegram=payload.send_to_telegram)
+                             send_to_telegram=payload.send_to_telegram,
+                             exam_questions_spec=exam_spec)
     return {"job_id": job_id}
+
+
+@app.post("/api/validate-url")
+async def validate_url_endpoint(payload: ValidateUrlRequest):
+    """Validate a link WITHOUT downloading it: URL shape + DNS and
+    public-IP check (the same SSRF guard the download uses).
+
+    The Mini App Worker calls this before downloading a file itself
+    (the .xlsx path — the extractor cannot fetch those): a Worker
+    cannot resolve DNS, so the check lives here. Returns
+    {"ok": true} or 400 with the Persian reason."""
+    try:
+        parsed = _validate_url(payload.url)
+        await asyncio.to_thread(_resolve_public_ips, parsed.hostname)
+    except UrlFetchError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return {"ok": True}
 
 
 @app.get("/api/ai-providers")
@@ -1256,6 +1316,52 @@ async def ai_test_endpoint(type: str = Form(""),
         logger.exception("ai-test failed for provider %s", provider.id)
         return {"ok": False, "error": "آزمایش ارائه‌دهنده ناموفق بود."}
     return {"ok": True, "provider": provider.id}
+
+
+@app.post("/api/descriptive-to-mcq")
+async def descriptive_to_mcq_endpoint(text: str = Form(""),
+                                      grade: str = Form(""),
+                                      subject: str = Form(""),
+                                      chapter: str = Form(""),
+                                      topic: str = Form(""),
+                                      difficulty: str = Form(""),
+                                      ai_providers: str = Form("")):
+    """Design one four-choice question from a descriptive question.
+
+    Form fields: text (the original descriptive question), grade /
+    subject / chapter / topic / difficulty (grounding context),
+    ai_providers (the Mini App Worker's configured failover list, as
+    JSON — same shape as /api/exam-questions). ALWAYS returns HTTP
+    200 JSON: {"ok": true, "question": {...}} on success, {"ok":
+    false, "error": <short Persian message>} when no provider is
+    configured, every provider fails, the model cannot derive a
+    definite answer, or the reply is not a valid four-choice
+    question. A failure never fabricates options or an answer — the
+    Mini App keeps the row staged as failed so it can be retried.
+    The text is never stored or logged here."""
+    text = re.sub(r"\s+", " ", (text or "")).strip()
+    if not text:
+        return {"ok": False, "error": "متن سوال تشریحی لازم است."}
+    if len(text) > 4000:
+        return {"ok": False, "error": "متن سوال تشریحی بیش از حد طولانی است."}
+    providers = parse_providers_list(ai_providers)
+    provider_or_list = list(providers) if providers else None
+    if provider_or_list is None:
+        try:
+            provider_or_list = resolve_provider("", None)
+        except AIProviderError:
+            provider_or_list = None
+    context = {"field": grade.strip(), "subject": subject.strip(),
+               "chapter": chapter.strip(), "topic": topic.strip(),
+               "difficulty": difficulty.strip().lower()}
+    try:
+        question = descriptive_to_mcq(provider_or_list, text, context)
+    except ExamQuestionsError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception:  # noqa: BLE001 - any other failure is a conversion failure
+        logger.exception("descriptive-to-mcq failed")
+        return {"ok": False, "error": "تبدیل سوال ناموفق شد — دوباره تلاش کن."}
+    return {"ok": True, "question": question}
 
 
 @app.get("/api/telegram-status")

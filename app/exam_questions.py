@@ -45,8 +45,13 @@ Output shape (``exam-questions.json``)::
        question_text, option_a, option_b, option_c, option_d,
        correct_option, explanation, image_url, source_page}],
      "rejected": [{"number": ..., "error": ...}],
+     "descriptive": [{number, question_text, chapter, difficulty,
+       source_page}] (mode == "extract" only: descriptive questions
+       printed without options — see parse_descriptive_text; the Mini
+       App stages them and designs four-choice questions from them
+       with AI, never inserting them as-is),
      "counts": {"parsed": N, "accepted": M, "rejected": K,
-                "without_explanation": W}}
+                "without_explanation": W, "descriptive": D}}
 
 ``without_explanation`` counts accepted rows whose ``explanation`` is
 empty — only ``mode == "extract"`` can produce those (best-effort AI);
@@ -77,6 +82,8 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "ExamQuestionsError",
     "build_exam_questions",
+    "descriptive_to_mcq",
+    "parse_descriptive_text",
     "parse_exam_text",
     "parse_key_text",
     "validate_miniapp_question",
@@ -609,6 +616,385 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
 
 
 # --------------------------------------------------------------------------
+# descriptive questions (mode=extract): printed with no options (or
+# fewer than 4) and no answer key — a «سوال تشریحی». The Mini App
+# cannot store one in ``questions`` (option_a..d + correct_option are
+# NOT NULL), so extract mode reports them separately and the Mini App
+# stages them, then designs a four-choice question from each with AI
+# (see descriptive_to_mcq). Deterministic parsing, no AI here.
+# --------------------------------------------------------------------------
+
+# A line that opens a descriptive question without a number: it ends
+# with a question mark, or it starts with a question/task word.
+_TASK_WORDS = (
+    "چیست", "چگونه", "چرا", "کدام", "چه", "کجا", "نام ببرید",
+    "ذکر کنید", "توضیح دهید", "شرح دهید", "بیان کنید", "مقایسه کنید",
+    "تفاوت", "محاسبه کنید", "بنویسید", "تعریف کنید", "مثال بزنید",
+    "بررسی کنید", "تحلیل کنید", "فهرست کنید", "مشخص کنید", "تعیین کنید",
+    "رسم کنید", "حل کنید", "مزایا", "معایب", "عوامل", "مراحل", "انواع",
+    "ویژگی", "کاربرد", "نقش", "اهمیت", "علل", "پیامد",
+)
+_DESCRIPTIVE_MIN_LEN = 10
+_DESCRIPTIVE_MAX_LEN = 2000
+_DESCRIPTIVE_MAX_ROWS = 500
+
+
+def parse_descriptive_text(result: dict) -> list[dict]:
+    """Find descriptive questions in extracted pages.
+
+    A block is descriptive when it looks like a question but carries
+    no complete set of 4 options and no key:
+
+    * numbered (``1. <stem>`` or a bare number + dash + stem lines)
+      with fewer than 4 option lines after it — a printed MCQ with
+      all 4 options is the parser's job, never a descriptive row;
+    * unnumbered: a question-like line (ends with «؟» or opens with a
+      task word) whose following lines hold fewer than 4 options —
+      except inside a «سوالات شایستگی» section, where a stem + 4 plain
+      lines is a bare-option MCQ and belongs to the parser.
+
+    Partial options (1–3 printed lines) stay inside the staged text
+    so the reviewer sees the whole original question; the AI designs
+    the full set of 4. Key sections, headings, page markers and bare
+    key letters are never questions. Returns [{number|None,
+    question_text, chapter|None, difficulty|None, source_page}].
+    """
+    lines = _page_lines(result)
+    out: list[dict] = []
+    seen: set[str] = set()
+    cur_chapter: str | None = None
+    cur_difficulty: str | None = None
+    in_section = False
+    in_key_section = False
+
+    def _is_plain(ln: str) -> bool:
+        if not ln or _PAGE_MARK_RE.match(ln):
+            return False
+        if (_COMPETENCY_RE.match(ln) or _DIFF_HEADING_RE.match(ln)
+                or _KEY_HEAD_RE.match(ln)):
+            return False
+        if (_OPT_RE.match(ln) or _PUNCT_ONLY_RE.match(ln)
+                or _BARE_NUM_RE.match(ln)):
+            return False
+        return True
+
+    def _next_idx(i: int) -> int | None:
+        while i < len(lines):
+            ln = _clean(lines[i][1])
+            if ln and not _PAGE_MARK_RE.match(ln):
+                return i
+            i += 1
+        return None
+
+    def _marked_stem_at(i: int) -> bool:
+        ln = _clean(lines[i][1])
+        if not ln or len(ln) < 3 or not _is_plain(ln):
+            return False
+        nxt = _next_idx(i + 1)
+        if nxt is None:
+            return False
+        m = _OPT_RE.match(_clean(lines[nxt][1]))
+        return bool(m) and _norm_option_letter(m.group(1)) == "A"
+
+    def _bare_run_ok(i: int) -> bool:
+        """Line i starts a run of bare-option MCQ groups (stem + 4
+        plain lines) — the parser's territory, never descriptive."""
+        j = i
+        while True:
+            idxs: list[int] = []
+            k = j
+            for _ in range(5):
+                k = _next_idx(k)
+                if k is None:
+                    return False
+                idxs.append(k)
+                k += 1
+            if not _is_plain(_clean(lines[idxs[0]][1])):
+                return False
+            for t in idxs[1:]:
+                if not _is_plain(_clean(lines[t][1])):
+                    return False
+            nxt = _next_idx(idxs[4] + 1)
+            if nxt is None:
+                return True
+            nln = _clean(lines[nxt][1])
+            if (_COMPETENCY_RE.match(nln) or _DIFF_HEADING_RE.match(nln)
+                    or _KEY_HEAD_RE.match(nln)):
+                return True
+            if _marked_stem_at(nxt):
+                return True
+            if _is_plain(nln):
+                j = nxt
+                continue
+            return False
+
+    def _skip_bare_run(j: int) -> int:
+        """Index just past a bare-option MCQ run starting at j."""
+        while True:
+            idxs: list[int] = []
+            k = j
+            for _ in range(5):
+                k = _next_idx(k)
+                if k is None:
+                    return len(lines)
+                idxs.append(k)
+                k += 1
+            nxt = _next_idx(idxs[4] + 1)
+            if nxt is None:
+                return len(lines)
+            nln = _clean(lines[nxt][1])
+            if (_COMPETENCY_RE.match(nln) or _DIFF_HEADING_RE.match(nln)
+                    or _KEY_HEAD_RE.match(nln)):
+                return nxt
+            if _marked_stem_at(nxt):
+                return nxt
+            if _is_plain(nln):
+                j = nxt
+                continue
+            return nxt
+
+    def _collect_block(j: int, first: str) -> tuple[str, int, int]:
+        """Gather a block's continuation lines from index j.
+
+        Stops at a heading, a key section, a question start, a bare
+        number or a bare key letter. Returns (text, next_index,
+        option_count): the option lines are consumed (up to 4) and
+        kept inside the text when fewer than 4 — the reviewer must
+        see the whole original question."""
+        parts = [first] if first else []
+        opt_count = 0
+        while j < len(lines):
+            ln = _clean(lines[j][1])
+            if not ln or _PAGE_MARK_RE.match(ln):
+                j += 1
+                continue
+            if (_COMPETENCY_RE.match(ln) or _DIFF_HEADING_RE.match(ln)
+                    or _KEY_HEAD_RE.match(ln) or _Q_START_RE.match(ln)
+                    or _BARE_NUM_RE.match(ln) or _BARE_KEY_RE.match(ln)):
+                break
+            if _OPT_RE.match(ln) or len(_OPT_INLINE_RE.findall(ln)) >= 2:
+                # Options on one line count as all their markers
+                # (الف) … ب) … ج) … د) is 4 options, not 1).
+                markers = _OPT_INLINE_RE.findall(ln)
+                opt_count += len(markers) if len(markers) >= 2 else 1
+                parts.append(ln)
+                j += 1
+                continue
+            if _is_plain(ln):
+                # A question-like line ends the block when the text so
+                # far already ends a sentence ("...؟" / "... ."): two
+                # questions on consecutive lines stay two rows instead
+                # of merging into one. A mid-sentence continuation
+                # (no final punctuation yet) still joins the stem.
+                if (parts and _is_question_like(ln)
+                        and re.search(r"[؟?.!]\s*$", parts[-1])):
+                    break
+                parts.append(ln)
+                j += 1
+                continue
+            break
+        text = _clean(" ".join(parts))
+        return text, j, opt_count
+
+    def _is_question_like(ln: str) -> bool:
+        stripped = re.sub(r"^[\s\-–—•\)\.]+" , "", ln)
+        if stripped.endswith(("؟", "?")):
+            return True
+        return any(stripped.startswith(w) for w in _TASK_WORDS)
+
+    def _emit(num: int | None, text: str, page_no: int | None) -> None:
+        if len(out) >= _DESCRIPTIVE_MAX_ROWS:
+            return
+        norm = _clean(text)
+        if not norm or len(norm) < _DESCRIPTIVE_MIN_LEN:
+            return
+        if len(norm) > _DESCRIPTIVE_MAX_LEN:
+            return
+        if norm in seen:
+            return
+        seen.add(norm)
+        out.append({
+            "number": num,
+            "question_text": norm,
+            "chapter": cur_chapter,
+            "difficulty": cur_difficulty,
+            "source_page": page_no,
+        })
+
+    i = 0
+    while i < len(lines):
+        page_no, raw_line = lines[i]
+        line = _clean(raw_line)
+        if not line or _PAGE_MARK_RE.match(line):
+            i += 1
+            continue
+        comp = _COMPETENCY_RE.match(line)
+        if comp:
+            in_key_section = False
+            in_section = True
+            cur_chapter = _clean(comp.group(2)) or None
+            cur_difficulty = None
+            i += 1
+            continue
+        diff = _DIFF_HEADING_RE.match(line)
+        if diff:
+            if not in_key_section:
+                cur_difficulty = _DIFF_MAP[diff.group(1)]
+            i += 1
+            continue
+        key_head = _KEY_HEAD_RE.match(line)
+        if key_head:
+            in_key_section = True
+            i += 1
+            continue
+        if in_key_section:
+            m = _Q_START_RE.match(line)
+            if m and len(_clean(m.group(3))) > 8 and not _KEY_PAIR_RE.match(line):
+                in_key_section = False
+            else:
+                i += 1
+                continue
+        m = _Q_START_RE.match(line)
+        if m:
+            try:
+                num = int(_digits(m.group(2)))
+            except ValueError:
+                num = None
+            stem = _clean(m.group(3))
+            if m.group(1):
+                stem = (m.group(1) + " " + stem).strip()
+            if len(stem) >= 3:
+                text, nxt, opts = _collect_block(i + 1, stem)
+                # A 4-option block is a printed MCQ, not descriptive;
+                # a 4-digit number is a year, not a question number.
+                if opts < 4 and (num is None or num <= 999
+                                 or _is_question_like(text)):
+                    _emit(num, text, page_no)
+                i = nxt if nxt > i else i + 1
+                continue
+            i += 1
+            continue
+        m = _BARE_NUM_RE.match(line)
+        if m:
+            try:
+                num = int(_digits(m.group(1)))
+            except ValueError:
+                i += 1
+                continue
+            nxt = _next_idx(i + 1)
+            if nxt is not None and _PUNCT_ONLY_RE.match(_clean(lines[nxt][1])):
+                text, nxt2, opts = _collect_block(nxt + 1, "")
+                if text and opts < 4 and (num <= 999 or _is_question_like(text)):
+                    _emit(num, text, page_no)
+                i = nxt2 if nxt2 > i else i + 1
+                continue
+            i += 1
+            continue
+        if _is_plain(line) and _is_question_like(line):
+            if in_section and _bare_run_ok(i):
+                i = _skip_bare_run(i)
+                continue
+            text, nxt, opts = _collect_block(i + 1, line)
+            if opts < 4:
+                _emit(None, text, page_no)
+            i = nxt if nxt > i else i + 1
+            continue
+        i += 1
+    return out
+
+
+_DESCRIPTIVE_SYSTEM = (
+    "تو طراح سوال آزمون چهارگزینه‌ای هستی. فقط از متن سوال تشریحی "
+    "داده‌شده استفاده کن؛ هیچ نکته‌ای از بیرون اضافه نکن. اگر از روی "
+    "سوال جواب قطعی درنمی‌آید، حدس نزن."
+)
+
+
+def descriptive_to_mcq(provider_or_list, text: str,
+                       context: dict | None = None) -> dict:
+    """Design one four-choice question from a descriptive question.
+
+    ``provider_or_list`` is the configured failover chain (the same
+    chain explanation writing uses); ``text`` is the original
+    descriptive question; ``context`` carries field/subject/chapter/
+    topic/difficulty for grounding. Returns the Mini App question
+    shape {question_text, option_a..d, correct_option, explanation}.
+    Raises :class:`ExamQuestionsError` with a Persian reason when no
+    provider is configured, every provider fails, the model cannot
+    derive a definite answer (never guess — the row stays staged as
+    failed), or the reply is not a valid four-choice question. No
+    fabricated options or answers ever leave this function.
+    """
+    if provider_or_list is None or (
+            isinstance(provider_or_list, list) and not provider_or_list):
+        raise ExamQuestionsError(
+            "هیچ ارائه‌دهنده‌ای برای هوش مصنوعی پیکربندی نشده است — "
+            "در تب هوش مصنوعی پنل، ارائه‌دهنده اضافه کن.")
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not text:
+        raise ExamQuestionsError("متن سوال تشریحی خالی است.")
+    ctx = context or {}
+    ctx_lines = []
+    for label, key in (("رشته", "field"), ("درس", "subject"),
+                       ("فصل", "chapter"), ("مبحث", "topic")):
+        value = str(ctx.get(key) or "").strip()
+        if value:
+            ctx_lines.append(f"{label}: {value}")
+    context_part = ("\n".join(ctx_lines) + "\n") if ctx_lines else ""
+    user = (
+        f"{context_part}سوال تشریحی:\n{text}\n\n"
+        "از روی همین سوال، یک سوال چهارگزینه‌ای استاندارد طراحی کن و فقط "
+        "همین شیء JSON را برگردان:\n"
+        '{"answerable": true, "question_text": "...", '
+        '"options": ["...", "...", "...", "..."], '
+        '"correct_option": "A", "explanation": "..."}\n'
+        "قوانین: دقیقاً ۴ گزینهٔ متفاوت و هم‌جنس که فقط یکی درست باشد؛ "
+        "گزینه‌های غلط باورپذیر و از همان مبحث باشند؛ توضیح در ۱ تا ۲ "
+        "جملهٔ فارسی بگو چرا گزینهٔ درست، درست است؛ برای ریاضی جواب "
+        "باید با محاسبهٔ دقیق به دست آید. اگر از روی سوال جواب قطعی "
+        "درنمی‌آید، به‌جای حدس این را برگردان:\n"
+        '{"answerable": false, "reason": "..."}'
+    )
+    try:
+        data = parse_json_response(_call_ai(provider_or_list,
+                                            _DESCRIPTIVE_SYSTEM, user))
+    except AIProviderError as exc:
+        raise ExamQuestionsError(str(exc)) from exc
+    if not isinstance(data, dict):
+        raise ExamQuestionsError(
+            "پاسخ هوش مصنوعی معتبر نیست — دوباره تلاش کن")
+    if data.get("answerable") is False:
+        reason = re.sub(r"\s+", " ", str(data.get("reason") or "")).strip()
+        suffix = f": {reason[:200]}" if reason else ""
+        raise ExamQuestionsError(
+            "از روی این سوال جواب قطعی درنمی‌آید" + suffix +
+            " — بازبین باید خودش سوال چهارگزینه‌ای بسازد.")
+    q_text = re.sub(r"\s+", " ",
+                    str(data.get("question_text") or "")).strip()
+    expl = re.sub(r"\s+", " ", str(data.get("explanation") or "")).strip()
+    raw_opts = data.get("options")
+    if isinstance(raw_opts, dict):
+        raw_opts = [raw_opts.get(k) for k in ("a", "b", "c", "d")]
+    if not isinstance(raw_opts, list) or len(raw_opts) != 4:
+        raise ExamQuestionsError(
+            "پاسخ هوش مصنوعی معتبر نیست — دوباره تلاش کن")
+    opts = [re.sub(r"\s+", " ", str(o or "")).strip() for o in raw_opts]
+    if len(set(opts)) != 4 or any(not o for o in opts):
+        raise ExamQuestionsError(
+            "پاسخ هوش مصنوعی معتبر نیست — دوباره تلاش کن")
+    corr = _norm_option_letter(str(data.get("correct_option") or ""))
+    if not corr or not q_text or not expl:
+        raise ExamQuestionsError(
+            "پاسخ هوش مصنوعی معتبر نیست — دوباره تلاش کن")
+    return {
+        "question_text": q_text,
+        "option_a": opts[0], "option_b": opts[1],
+        "option_c": opts[2], "option_d": opts[3],
+        "correct_option": corr, "explanation": expl,
+    }
+
+
+# --------------------------------------------------------------------------
 # image input (a photo of questions -> OCR through the PDF path)
 # --------------------------------------------------------------------------
 
@@ -1031,6 +1417,7 @@ def build_exam_questions(result: dict, spec: dict,
 
     questions: list[dict] = []
     rejected: list[dict] = []
+    descriptive: list[dict] = []
     without_explanation = 0
     if mode == "extract":
         key = dict(spec.get("key") or {})
@@ -1038,6 +1425,17 @@ def build_exam_questions(result: dict, spec: dict,
             key.update(parse_key_text(spec["key_text"]))
         rows, parse_rejected = parse_exam_text(result, key)
         rejected.extend(parse_rejected)
+        # Descriptive questions (no options / fewer than 4, no key):
+        # staged by the Mini App, never inserted as-is. A question
+        # the parser already read as a printed MCQ is never staged —
+        # overlap is judged on the normalised stem.
+        descriptive = parse_descriptive_text(result)
+        parsed_stems = {_clean(r["question_text"]) for r in rows}
+        descriptive = [d for d in descriptive
+                       if not any(d["question_text"] == s
+                                  or d["question_text"].startswith(s)
+                                  or s.startswith(d["question_text"])
+                                  for s in parsed_stems)]
         # Explanations are best-effort in extract mode: the questions
         # are printed in the book, parsing them needs no AI. Try one
         # AI batch when a provider list / default is available; when
@@ -1157,8 +1555,10 @@ def build_exam_questions(result: dict, spec: dict,
                    "pages": len(pages)},
         "questions": returned,
         "rejected": rejected,
+        "descriptive": descriptive,
         "counts": {"parsed": len(questions) + len(rejected),
                    "accepted": len(returned),
                    "rejected": len(rejected),
-                   "without_explanation": without_explanation},
+                   "without_explanation": without_explanation,
+                   "descriptive": len(descriptive)},
     }
