@@ -7,6 +7,12 @@ Two input paths, one output shape (the Mini App ``questions`` rows):
   the correct answer ONLY from an answer key (embedded «پاسخنامه» section
   or a separately supplied key file/text), and generate the explanatory
   answer with AI when the source has none — but only as a best effort:
+  unnumbered questions (a bare stem followed by an «الف)» option line),
+  bare-option questions (stem + 4 plain lines, inside «سوالات شایستگی»
+  sections only), and bare-letter/digit keys (one entry per line, in
+  question order, scoped to their section) are parsed the same way;
+  «سوالات شایستگی N <title>» headings set the chapter and
+  «سوالات/سطح آسان|متوسط|سخت|دشوار» headings set the difficulty.
   extracting printed questions is deterministic parsing and does NOT
   need AI. When every provider fails (or none is configured) the rows
   are still accepted with an empty explanation and the job finishes
@@ -220,14 +226,32 @@ _Q_START_RE = re.compile(
 _BARE_NUM_RE = re.compile(r"^\s*[-–—]?\s*([0-9۰-۹٠-٩]+)\s*[-–—]?\s*$")
 _PUNCT_ONLY_RE = re.compile(r"^[\s\-–—ـ\.\)\(:؛,]+$")
 _OPT_RE = re.compile(
-    r"^\s*(الف|ب|ج|د|[1-4۱-۴]|[A-Da-d])(?=[\s\-–—\.\)\u0640:]|$)\s*(.+)$")
+    r"^\s*(الف|ب|ج|د|[1-4۱-۴]|[A-Da-d])(?=[\s\-–—\.\)\(\u0640:]|$)\s*(.+)$")
 _OPT_INLINE_RE = re.compile(
-    r"(الف|ب|ج|د)\s*[\.\)\-:ـ]\s*")
+    r"(الف|ب|ج|د)\s*[\.\)\(\-:ـ]\s*")
+# Tourism-book layout (deterministic, no AI): competency sections,
+# difficulty sub-headings, bare-letter keys, bare options.
+_COMPETENCY_RE = re.compile(
+    r"^\s*سوالات\s*شایستگی\s*([0-9۰-۹٠-٩]+)\s*(.*)$")
+_DIFF_HEADING_RE = re.compile(
+    r"^\s*(?:سوالات|سطح)\s+(آسان|متوسط|سخت|دشوار)\s*(?:\([^)]*\))?\s*[:：]?\s*$")
+_DIFF_MAP = {"آسان": "easy", "متوسط": "medium", "سخت": "hard",
+            "دشوار": "hard"}
+_PAGE_MARK_RE = re.compile(
+    r"^\s*---+\s*صفحه[ٔه]?\s*[0-9۰-۹٠-٩]+\s*---+\s*$")
+# One bare key entry on its own line: a Persian / Latin letter or a
+# digit 1-4, with an optional trailing separator.
+_BARE_KEY_RE = re.compile(
+    r"^\s*(الف|ب|ج|د|[1-4۱-۴]|[A-Da-d])\s*[\.\)\u0640:]?\s*$")
 def _option_text(rest: str) -> str:
     """The dash after the option letter is a visual separator and the
     content can sit on either side of it: ``الف RF -`` means "RF",
     ``الف PH - قلیایی قوی`` means "PH قلیایی قوی", ``الف 3 - الیه``
-    means "3 الیه". Join both sides of the first dash."""
+    means "3 الیه". Join both sides of the first dash. The separator
+    itself is stripped first: ``الف) تهران`` means "تهران" (the
+    paren/dot/colon form leaves a leading ")" in the option otherwise
+    — the tourism book writes every option that way)."""
+    rest = re.sub(r"^[\s\.\)\(\:\-–—ـ]+", "", rest or "")
     parts = re.split(r"[\-–—ـ]", rest, maxsplit=1)
     if len(parts) == 2:
         return _clean(parts[0] + " " + parts[1])
@@ -258,15 +282,40 @@ def _page_lines(result: dict) -> list[tuple[int, str]]:
 def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[list[dict], list[dict]]:
     """Parse already-designed questions out of extracted pages.
 
-    Expected layout (the real Ziba-Amooz exam files)::
+    Layouts (all deterministic, no AI)::
 
-        -1 <stem...>
-        الف - <option>   ب - <option>   ج - <option>   د - <option>
+        numbered (the real Ziba-Amooz exam files):
+            -1 <stem...>
+            الف - <option>   ب - <option>   ج - <option>   د - <option>
+        unnumbered (tourism book): a bare stem line whose next
+        non-empty line is an «الف)» option line; options on separate
+        lines. A third layout has bare options — stem + 4 plain lines
+        with no markers — recognised only inside a «سوالات شایستگی»
+        section, where the strict stem + 4 plain lines grouping is
+        unambiguous. A «پاسخنامه» section is read as the key: it may
+        list bare option letters/digits (one per line, in question
+        order) instead of «1-ب» pairs. «سوالات شایستگی N <title>»
+        headings set the chapter and «سوالات/سطح آسان|متوسط|سخت|دشوار»
+        headings set the difficulty of the questions that follow.
 
-    Options may also sit on separate lines, and a «پاسخنامه» section at
-    the end is read as the key. Returns (parsed_rows, rejected) where a
-    parsed row still needs a correct answer + explanation before it can
-    be inserted; rows with fewer than 4 options are rejected here.
+    Section scoping: a «سوالات شایستگی» heading remembers
+    ``section_base`` (how many questions were parsed before it). Bare
+    key entries map positionally onto that section's questions
+    (``section_base + position``); numbered key pairs map the same way
+    when the section's questions are unnumbered, and by their printed
+    number when the section's questions are numbered (today's global
+    behaviour — the 818-question exam has a single key section and no
+    competency headings, so base is 0 and nothing changes there).
+    A key section runs to the next competency heading or the end of
+    the text: what follows a key is the next section (or trailing
+    project text, which is swallowed, never parsed as questions).
+
+    Returns (parsed_rows, rejected) where a parsed row still needs a
+    correct answer + explanation before it can be inserted; rows with
+    fewer than 4 options are rejected here. Rows carry ``difficulty``
+    (only when a difficulty heading was seen) and ``chapter`` (only
+    when a competency heading was seen); ``build_exam_questions``
+    falls back to the spec values otherwise.
     """
     key = dict(key or {})
     lines = _page_lines(result)
@@ -277,9 +326,19 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
     rejected: list[dict] = []
     cur: dict | None = None
     last_num = 0
+    # --- section state (tourism-book layout) ---
+    in_section = False          # inside a «سوالات شایستگی» section
+    section_base = 0            # rows parsed before the current section
+    section_numbered = False    # this section's questions carry printed numbers
+    cur_chapter: str | None = None
+    cur_difficulty: str | None = None
+    bare_mode = False           # current question's options are bare lines
+    in_key_section = False
+    key_base = 0
+    key_pos = 0
 
     def flush():
-        nonlocal cur
+        nonlocal cur, bare_mode
         if cur is None:
             return
         opts = cur["options"]
@@ -296,27 +355,141 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 opts[0], opts[1], opts[2], opts[3])
             rows.append(cur)
         cur = None
+        bare_mode = False
 
-    in_key_section = False
+    def _next_idx(i: int) -> int | None:
+        """Index of the next non-empty, non-page-marker line at/after i."""
+        while i < len(lines):
+            ln = _clean(lines[i][1])
+            if ln and not _PAGE_MARK_RE.match(ln):
+                return i
+            i += 1
+        return None
+
+    def _is_plain(ln: str) -> bool:
+        """A content line that is not a heading, option, key or number."""
+        if not ln or _PAGE_MARK_RE.match(ln):
+            return False
+        if (_COMPETENCY_RE.match(ln) or _DIFF_HEADING_RE.match(ln)
+                or _KEY_HEAD_RE.match(ln)):
+            return False
+        if (_OPT_RE.match(ln) or _PUNCT_ONLY_RE.match(ln)
+                or _BARE_NUM_RE.match(ln)):
+            return False
+        return True
+
+    def _marked_stem_at(i: int) -> bool:
+        """Line i is a plausible unnumbered stem whose next non-empty
+        line is an «الف)» option line. Prose is never followed by an
+        «الف)» line except as a question stem."""
+        ln = _clean(lines[i][1])
+        if not ln or len(ln) < 3 or not _is_plain(ln):
+            return False
+        nxt = _next_idx(i + 1)
+        if nxt is None:
+            return False
+        m = _OPT_RE.match(_clean(lines[nxt][1]))
+        return bool(m) and _norm_option_letter(m.group(1)) == "A"
+
+    def _bare_run_ok(i: int) -> bool:
+        """Line i starts a run of bare-option questions: groups of a
+        stem + 4 plain lines, ending at a heading, a key section, a
+        marked stem, or the end of the text."""
+        j = i
+        while True:
+            idxs: list[int] = []
+            k = j
+            for _ in range(5):
+                k = _next_idx(k)
+                if k is None:
+                    return False
+                idxs.append(k)
+                k += 1
+            if not _is_plain(_clean(lines[idxs[0]][1])):
+                return False
+            for t in idxs[1:]:
+                if not _is_plain(_clean(lines[t][1])):
+                    return False
+            nxt = _next_idx(idxs[4] + 1)
+            if nxt is None:
+                return True
+            nln = _clean(lines[nxt][1])
+            if (_COMPETENCY_RE.match(nln) or _DIFF_HEADING_RE.match(nln)
+                    or _KEY_HEAD_RE.match(nln)):
+                return True
+            if _marked_stem_at(nxt):
+                return True
+            if _is_plain(nln):
+                j = nxt
+                continue
+            return False
+
     for li, (page_no, raw_line) in enumerate(lines):
         line = _clean(raw_line)
-        if not line:
+        if not line or _PAGE_MARK_RE.match(line):
+            continue
+        comp = _COMPETENCY_RE.match(line)
+        if comp:
+            flush()
+            in_key_section = False
+            in_section = True
+            section_base = len(rows)
+            section_numbered = False
+            title = _clean(comp.group(2))
+            cur_chapter = title or None
+            cur_difficulty = None
+            continue
+        diff = _DIFF_HEADING_RE.match(line)
+        if diff:
+            if in_key_section:
+                # Grouping sub-heading inside a key section — the key
+                # entries stay positional; the heading changes nothing.
+                continue
+            cur_difficulty = _DIFF_MAP[diff.group(1)]
             continue
         key_head = _KEY_HEAD_RE.match(line)
         if key_head:
             # A key section is a heading line on its own ("پاسخنامه",
             # "کلید سوالات"), NOT any line that merely contains the word
             # "کلید" (e.g. "کلید دستگاه را خاموش کن" is an option).
+            flush()
             in_key_section = True
-            key.update(parse_key_text(key_head.group(2) or ""))
+            key_base = section_base
+            key_pos = 0
+            for n, letter in parse_key_text(key_head.group(2) or "").items():
+                key[n if section_numbered else key_base + n] = letter
             continue
         if in_key_section:
+            m = _BARE_KEY_RE.match(line)
+            if m:
+                letter = _norm_option_letter(m.group(1))
+                if letter:
+                    key_pos += 1
+                    key[key_base + key_pos] = letter
+                continue
+            pairs = parse_key_text(line)
+            if pairs:
+                for n, letter in pairs.items():
+                    # Numbered sections: pairs name printed numbers
+                    # (today's global behaviour). Unnumbered sections:
+                    # pairs name positions inside the section.
+                    key[n if section_numbered else key_base + n] = letter
+                continue
             m = _Q_START_RE.match(line)
             if m and len(_clean(m.group(2))) > 8 and not _KEY_PAIR_RE.match(line):
                 in_key_section = False
             else:
-                key.update(parse_key_text(line))
                 continue
+        if cur is not None and bare_mode and len(cur["options"]) < 4:
+            if _OPT_RE.match(line):
+                pass  # marked option inside a bare block: normal branch
+            elif _is_plain(line):
+                cur["options"].append(line)
+                if len(cur["options"]) > 4:
+                    cur["options"] = cur["options"][:4]
+                continue
+            else:
+                flush()
         m = _OPT_RE.match(line)
         if m and cur is not None and len(cur["options"]) < 4:
             letter = _norm_option_letter(m.group(1))
@@ -356,9 +529,11 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 continue
             flush()
             last_num = num
+            section_numbered = True
             cur = {"number": num, "question_text": stem,
                    "options": [], "source_page": page_no,
-                   "explanation": None, "image_name": None}
+                   "explanation": None, "image_name": None,
+                   "difficulty": cur_difficulty, "chapter": cur_chapter}
             continue
         m = _BARE_NUM_RE.match(line)
         if m:
@@ -376,12 +551,37 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
             if num > last_num and _PUNCT_ONLY_RE.match(nxt):
                 flush()
                 last_num = num
+                section_numbered = True
                 cur = {"number": num, "question_text": "",
                        "options": [], "source_page": page_no,
-                       "explanation": None, "image_name": None}
+                       "explanation": None, "image_name": None,
+                       "difficulty": cur_difficulty, "chapter": cur_chapter}
             continue
         if _PUNCT_ONLY_RE.match(line):
             continue
+        # Unnumbered question: a bare stem whose next non-empty line is
+        # an «الف)» option, or (inside a competency section only) a stem
+        # starting a run of bare-option questions. Only between
+        # questions — a line inside an unfinished question is a
+        # continuation, never a new stem.
+        if cur is None or len(cur["options"]) == 4:
+            if _marked_stem_at(li):
+                flush()
+                last_num += 1
+                cur = {"number": last_num, "question_text": line,
+                       "options": [], "source_page": page_no,
+                       "explanation": None, "image_name": None,
+                       "difficulty": cur_difficulty, "chapter": cur_chapter}
+                continue
+            if in_section and _bare_run_ok(li):
+                flush()
+                last_num += 1
+                cur = {"number": last_num, "question_text": line,
+                       "options": [], "source_page": page_no,
+                       "explanation": None, "image_name": None,
+                       "difficulty": cur_difficulty, "chapter": cur_chapter}
+                bare_mode = True
+                continue
         if cur is not None:
             expl = _EXPL_RE.match(line)
             if expl:
@@ -858,10 +1058,18 @@ def build_exam_questions(result: dict, spec: dict,
                                  "error": "no answer key for this question"})
                 continue
             expl = (row.get("explanation") or "").strip() or expl_map.get(row["number"], "")
+            # Difficulty / chapter from the source headings when the
+            # parser found them (tourism-book sections); otherwise the
+            # spec values, exactly as before.
+            diff = (row.get("difficulty") or "").strip().lower()
+            if diff not in _DIFFICULTIES:
+                diff = str(spec.get("difficulty") or "medium").strip().lower()
+                if diff not in _DIFFICULTIES:
+                    diff = "medium"
             q = {
-                "grade": grade, "subject": subject, "chapter": chapter,
-                "difficulty": str(spec.get("difficulty") or "medium").strip().lower()
-                if str(spec.get("difficulty") or "").strip().lower() in _DIFFICULTIES else "medium",
+                "grade": grade, "subject": subject,
+                "chapter": row.get("chapter") or chapter,
+                "difficulty": diff,
                 "question_text": row["question_text"],
                 "option_a": row["option_a"], "option_b": row["option_b"],
                 "option_c": row["option_c"], "option_d": row["option_d"],
@@ -935,15 +1143,22 @@ def build_exam_questions(result: dict, spec: dict,
             questions.extend(got)
             rejected.extend(rej)
 
+    # Extract mode returns every printed question: the count cap exists
+    # for generate mode (each batch is an AI call, at most 40 per job),
+    # but extraction is deterministic parsing — a 360-question book
+    # must yield all 360 rows, not the first 8. (The Mini App imports
+    # at most 500 rows per upload, so a book with more printed
+    # questions still needs a follow-up import path.)
+    returned = questions if mode == "extract" else questions[:count]
     return {
         "mode": mode,
         "grade": grade, "subject": subject, "chapter": chapter,
         "source": {"filename": result.get("filename") or "",
                    "pages": len(pages)},
-        "questions": questions[:count],
+        "questions": returned,
         "rejected": rejected,
         "counts": {"parsed": len(questions) + len(rejected),
-                   "accepted": len(questions[:count]),
+                   "accepted": len(returned),
                    "rejected": len(rejected),
                    "without_explanation": without_explanation},
     }

@@ -119,6 +119,159 @@ def test_parse_key_word_inside_option_is_not_a_key_section():
     assert rows[0]["options"][0].startswith("کلید دستگاه")
 
 
+TOURISM_SAMPLE = """سوالات شایستگی 1 کلیات و مفاهیم پایه صنعت گردشگری
+سوالات آسان
+کدام یک از موارد زیر جزو تعاریف گردشگری نیست؟
+الف) فعالیت‌هایی که افراد برای مدتی کمتر از یک سال انجام می‌دهند.
+ب) فعالیت‌هایی که افراد به قصد اشتغال در مقصد انجام می‌دهند.
+ج) فعالیت‌هایی که افراد برای اهداف مختلف انجام می‌دهند.
+د) فعالیت‌هایی که افراد در خارج از محل زندگی خود انجام می‌دهند.
+کدام یک از موارد زیر جزو جاذبه‌های طبیعی محسوب نمی‌شود؟
+الف) کوه دماوند
+ب) کویر لوت
+ج) موزه ملی ایران
+د) جنگل‌های هیرکانی
+سوالات متوسط
+کدام یک از موارد زیر جزو خدمات کلیدی گردشگری محسوب می‌شود؟
+الف) خدمات حمل و نقل
+ب) تولید صنایع دستی
+ج) کشاورزی
+د) استخراج معادن
+پاسخنامه
+ب
+ج
+الف
+سوالات شایستگی 2 بررسی ویژگی های جغرافیایی ایران
+سطح سخت
+کدام گزینه درباره اقلیم ایران درست است؟
+الف) سراسر کشور گرم و خشک است.
+ب) تنوع اقلیمی گسترده‌ای دارد.
+ج) فقط دو فصل دارد.
+د) بارندگی در همه جا یکسان است.
+کدام گزینه درباره دریای خزر درست نیست؟
+الف) بزرگ‌ترین دریاچه جهان است.
+ب) آب آن شیرین است.
+ج) در شمال ایران قرار دارد.
+د) سواحل آن گردشگری است.
+پاسخنامه
+ب
+"""
+
+
+def test_parse_unnumbered_tourism_style():
+    """Tourism-book layout: unnumbered stems, «الف)» options on their
+    own lines, a bare-letter «پاسخنامه» per section (positional), and
+    difficulty + chapter from the headings. The second section's key
+    is one letter short: its tail question parses but has no answer —
+    it must be rejected at build time, never guessed."""
+    rows, rejected = parse_exam_text(_result_from_text(TOURISM_SAMPLE))
+    assert rejected == []
+    assert len(rows) == 5
+    assert [r["number"] for r in rows] == [1, 2, 3, 4, 5]
+    assert [r["correct_option"] for r in rows] == ["B", "C", "A", "B", None]
+    assert [r["difficulty"] for r in rows] == ["easy", "easy", "medium",
+                                               "hard", "hard"]
+    assert [r["chapter"] for r in rows] == [
+        "کلیات و مفاهیم پایه صنعت گردشگری"] * 3 + [
+        "بررسی ویژگی های جغرافیایی ایران"] * 2
+    # No ")" left in the options: "الف) ..." means the text after ")".
+    assert rows[0]["option_a"] == ("فعالیت‌هایی که افراد برای مدتی کمتر "
+                                   "از یک سال انجام می‌دهند.")
+    assert rows[0]["option_b"].startswith("فعالیت‌هایی که افراد به قصد")
+    # Build: the keyless tail question is rejected, never guessed.
+    out = build_exam_questions(
+        _result_from_text(TOURISM_SAMPLE),
+        {"mode": "extract", "grade": "—", "subject": "گردشگری",
+         "chapter": "مقدمه"}, provider=None)
+    assert out["counts"]["parsed"] == 5
+    assert out["counts"]["accepted"] == 4
+    assert out["counts"]["rejected"] == 1
+    assert out["rejected"][0]["error"] == "no answer key for this question"
+    assert out["counts"]["without_explanation"] == 4
+    assert [q["difficulty"] for q in out["questions"]] == [
+        "easy", "easy", "medium", "hard"]
+    assert [q["chapter"] for q in out["questions"]] == [
+        "کلیات و مفاهیم پایه صنعت گردشگری"] * 3 + [
+        "بررسی ویژگی های جغرافیایی ایران"]
+
+
+def test_parse_bare_options_section7_style():
+    """Section 7 of the tourism book: stem + 4 bare option lines (no
+    markers), digit keys (1-4) under a difficulty sub-heading inside
+    the key section, and a «--- صفحهٔ N ---» marker mid-question that
+    must be skipped, never eaten as an option."""
+    text = ("سوالات شایستگی 7 بررسی معماری ایران از دیدگاه گردشگری\n"
+            "سوالات آسان:\n"
+            "کدام گزینه، تعریفی نادرست از معماری ارائه می‌دهد؟\n"
+            "هنر طراحی و ساخت فضاهای زیستی\n"
+            "زبانی برای بیان زیبایی‌شناسی\n"
+            "تلفیقی از تکنیک و هنر\n"
+            "هنری که صرفاً به زیبایی می‌پردازد\n"
+            "کدام عنصر معماری، ویژگی بارز سبک هخامنشی است؟\n"
+            "ستون‌های بلند و سرستون‌های تزئینی\n"
+            "گنبدهای خشتی\n"
+            "--- صفحهٔ 219 ---\n"
+            "آیینه‌کاری‌های خیره‌کننده\n"
+            "حیاط مرکزی\n"
+            "پاسخنامه:\n"
+            "سوالات آسان:\n"
+            "4\n"
+            "1\n")
+    rows, rejected = parse_exam_text(_result_from_text(text))
+    assert rejected == []
+    assert len(rows) == 2
+    assert [r["number"] for r in rows] == [1, 2]
+    assert [r["correct_option"] for r in rows] == ["D", "A"]
+    assert [r["difficulty"] for r in rows] == ["easy", "easy"]
+    assert [r["chapter"] for r in rows] == [
+        "بررسی معماری ایران از دیدگاه گردشگری"] * 2
+    assert rows[0]["options"] == [
+        "هنر طراحی و ساخت فضاهای زیستی",
+        "زبانی برای بیان زیبایی‌شناسی",
+        "تلفیقی از تکنیک و هنر",
+        "هنری که صرفاً به زیبایی می‌پردازد"]
+    assert rows[1]["options"] == [
+        "ستون‌های بلند و سرستون‌های تزئینی",
+        "گنبدهای خشتی",
+        "آیینه‌کاری‌های خیره‌کننده",
+        "حیاط مرکزی"]
+
+
+def test_parse_option_paren_separator():
+    # "الف) تهران" is "تهران" (the ")" is a separator, not content);
+    # the book's typo "ب(" is tolerated the same way.
+    text = ("کدام گزینه درست است؟\n"
+            "الف) یک\nب) دو\nج) سه\nد) چهار\n"
+            "کدام گزینه نادرست است؟\n"
+            "الف) پنج\nب( شش\nج) هفت\nد) هشت\n")
+    rows, rejected = parse_exam_text(_result_from_text(text))
+    assert rejected == []
+    assert rows[0]["options"] == ["یک", "دو", "سه", "چهار"]
+    assert rows[1]["options"] == ["پنج", "شش", "هفت", "هشت"]
+
+
+def test_build_extract_returns_all_questions():
+    """Extract mode returns every printed question — the count cap is
+    for generate mode only (each batch is an AI call). Asking for 8
+    must still return all 12 parsed rows here."""
+    lines = ["سوالات شایستگی 1 بخش یک"]
+    for i in range(1, 13):
+        lines.append(f"سؤال شماره {i} کدام گزینه درست است؟")
+        lines += ["الف) یک", "ب) دو", "ج) سه", "د) چهار"]
+    lines.append("پاسخنامه")
+    lines += ["ب"] * 12
+    out = build_exam_questions(
+        _result_from_text("\n".join(lines)),
+        {"mode": "extract", "grade": "—", "subject": "گردشگری",
+         "chapter": "مقدمه", "count": 8}, provider=None)
+    assert out["counts"] == {"parsed": 12, "accepted": 12, "rejected": 0,
+                             "without_explanation": 12}
+    assert len(out["questions"]) == 12
+    assert all(q["correct_option"] == "B" for q in out["questions"])
+    assert all(q["chapter"] == "بخش یک" for q in out["questions"])
+    assert all(q["difficulty"] == "medium" for q in out["questions"])
+
+
 def test_validate_miniapp_question_requires_correct_and_explanation():
     good = {"grade": "—", "subject": "ناخن", "chapter": "فصل ۱",
             "difficulty": "medium", "question_text": "س؟",
