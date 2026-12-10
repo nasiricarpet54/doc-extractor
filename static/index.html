@@ -61,6 +61,14 @@
       <input type="file" id="fileInput" accept=".pdf,.docx,.epub,.html,.htm,.txt,.md">
     </div>
     <div style="margin-top:14px">
+      <label for="ocrEngineSelect">موتور خواندن صفحه‌های اسکن‌شده (OCR):</label>
+      <select id="ocrEngineSelect" style="margin-top:6px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-family:inherit;font-size:14px">
+        <option value="tesseract" selected>Tesseract — پیش‌فرض</option>
+        <option value="ketab">Ketab OCR — دقیق‌تر برای متن فارسی</option>
+      </select>
+      <div class="muted" style="margin-top:4px">Ketab OCR متن فارسی چاپی را دقیق‌تر می‌خواند؛ بار اول چند دقیقه برای دانلود مدل‌ها طول می‌کشد.</div>
+    </div>
+    <div style="margin-top:14px">
       <label style="cursor:pointer"><input type="checkbox" id="saveExam"> ذخیره در دیتابیس آزمون‌ساز (بانک سؤال)</label>
       <div id="examFields" style="display:none;margin-top:10px">
         <div style="display:flex;gap:8px">
@@ -258,7 +266,9 @@ function aiChoice() {
   const key = document.getElementById('apiKeyInput').value.trim();
   const out = { interactive: on, ai_provider: provider,
                 translate: document.getElementById('translateBox').checked,
-                translate_lang: document.getElementById('translateLangSelect').value || 'fa' };
+                translate_lang: document.getElementById('translateLangSelect').value || 'fa',
+                // OCR engine for scanned pages (not AI): "tesseract" default, "ketab" opt-in
+                ocr_engine: document.getElementById('ocrEngineSelect').value || 'tesseract' };
   // a missing AI key must NEVER block the upload: the book is made
   // plain (the golden rule) and the note says why.
   document.getElementById('aiNote').textContent = AI_NOTE_DEFAULT;
@@ -362,6 +372,7 @@ async function upload(file) {
   fd.append('ai_provider', ai.ai_provider);
   fd.append('translate', ai.translate ? 'true' : 'false');
   fd.append('translate_lang', ai.translate_lang);
+  fd.append('ocr_engine', ai.ocr_engine);
   if (ai.ai_api_key) fd.append('ai_api_key', ai.ai_api_key);
   if (ai.ai_custom_base_url) fd.append('ai_custom_base_url', ai.ai_custom_base_url);
   if (ai.ai_custom_api_key) fd.append('ai_custom_api_key', ai.ai_custom_api_key);
