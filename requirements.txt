@@ -7,6 +7,9 @@ ebooklib>=0.18
 beautifulsoup4>=4.12
 lxml>=5.0
 pytesseract>=0.3.13
+# Optional OCR engine for scanned Persian pages (opt-in per job via
+# ocr_engine="ketab"; the default stays Tesseract). ONNX, CPU-only.
+ketab-ocr>=1.6
 Pillow>=10.0
 python-multipart>=0.0.9
 httpx>=0.27

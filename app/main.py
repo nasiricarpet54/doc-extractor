@@ -59,6 +59,7 @@ from app.excel_questions import (ExcelQuestionsError,
                                  parse_excel_questions)
 from app.inbook_questions import detect_inbook_questions
 from app.extract import SUPPORTED, extract_file
+from app.extract.ketab import normalize_engine
 from app.fetch_url import (UrlFetchError, _resolve_public_ips,
                              _validate_url, fetch_url_to_file)
 from app.render_book import write_book_html
@@ -353,7 +354,8 @@ def _provider_label(provider_or_list) -> str | None:
 def _run_extraction(job_id: str, filename: str, input_path: Path,
                     custom_provider: dict | None = None,
                     preset_api_key: str | None = None,
-                    ai_providers: list | None = None):
+                    ai_providers: list | None = None,
+                    ocr_engine: str = "tesseract"):
     # one extraction at a time (see MAX_WORKERS): a full book already
     # takes most of a 1 GB container, and two at once would OOM it.
     # The result itself is NOT kept in memory — it lives in
@@ -367,7 +369,8 @@ def _run_extraction(job_id: str, filename: str, input_path: Path,
             _set(job_id, status="processing", progress=0.0)
             out_dir = _job_dir(job_id)
             result = extract_file(input_path, out_dir,
-                                  _progress(job_id, scale=0.5))
+                                  _progress(job_id, scale=0.5),
+                                  ocr_engine=normalize_engine(ocr_engine))
             _set(job_id, progress=0.5)
             # extractors name the result after the saved input file ("input.pdf");
             # show the real file name instead.
@@ -809,7 +812,8 @@ def _start_job(filename: str, input_path: Path,
                preset_api_key: str | None = None,
                ai_providers: list | None = None,
                send_to_telegram: bool = True,
-               exam_questions_spec: dict | None = None) -> str:
+               exam_questions_spec: dict | None = None,
+               ocr_engine: str = "tesseract") -> str:
     """Create a job for an already-saved input file and start extraction.
 
     The job id is the input file's parent directory name, so the caller
@@ -834,10 +838,12 @@ def _start_job(filename: str, input_path: Path,
                         "translate": translate,
                         "translate_lang": translate_lang,
                         "send_to_telegram": send_to_telegram,
-                        "exam_questions_spec": exam_questions_spec}
+                        "exam_questions_spec": exam_questions_spec,
+                        "ocr_engine": normalize_engine(ocr_engine)}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_extraction, job_id, filename, input_path,
-                              custom_provider, preset_api_key, ai_providers)
+                              custom_provider, preset_api_key, ai_providers,
+                              normalize_engine(ocr_engine))
     return job_id
 
 
@@ -856,6 +862,7 @@ class UrlRequest(BaseModel):
     translate: bool = False
     translate_lang: str = "fa"
     send_to_telegram: bool = True
+    ocr_engine: str = "tesseract"
     # Phase 0.17.1 (Azmoonyar "download from link"): when exam_mode is
     # "generate" or "extract", the downloaded document also runs the
     # exam-questions step (same spec as /api/exam-questions) and the
@@ -896,7 +903,8 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                            ai_providers: str = Form(""),
                            translate: bool = Form(False),
                            translate_lang: str = Form("fa"),
-                           send_to_telegram: bool = Form(True)):
+                           send_to_telegram: bool = Form(True),
+                           ocr_engine: str = Form("tesseract")):
     ext = Path(file.filename or "").suffix.lower()
     if ext not in SUPPORTED and ext not in IMAGE_EXTS:
         raise HTTPException(400, f"Unsupported file type: {ext or '(none)'} — "
@@ -944,7 +952,8 @@ async def extract_endpoint(background_tasks: BackgroundTasks,
                custom_provider=custom_provider,
                preset_api_key=preset_api_key,
                ai_providers=providers,
-               send_to_telegram=send_to_telegram)
+               send_to_telegram=send_to_telegram,
+               ocr_engine=ocr_engine)
     return {"job_id": job_id}
 
 
@@ -1118,7 +1127,8 @@ async def exam_questions_endpoint(background_tasks: BackgroundTasks,
 def _run_url_extraction(job_id: str, url: str,
                         custom_provider: dict | None = None,
                         preset_api_key: str | None = None,
-                        ai_providers: list | None = None):
+                        ai_providers: list | None = None,
+                        ocr_engine: str = "tesseract"):
     """Download a link in the background, then run the normal extraction.
 
     The endpoint returns the job id immediately, so a slow host
@@ -1146,7 +1156,8 @@ def _run_url_extraction(job_id: str, url: str,
     downloaded.replace(input_path)
     _set(job_id, filename=filename)
     _run_extraction(job_id, filename, input_path,
-                    custom_provider, preset_api_key, ai_providers)
+                    custom_provider, preset_api_key, ai_providers,
+                    normalize_engine(ocr_engine))
 
 
 def _create_url_job(url: str, background_tasks: BackgroundTasks,
@@ -1157,7 +1168,8 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                     preset_api_key: str | None,
                     ai_providers: list | None = None,
                     send_to_telegram: bool = True,
-                    exam_questions_spec: dict | None = None) -> str:
+                    exam_questions_spec: dict | None = None,
+                    ocr_engine: str = "tesseract") -> str:
     """Create a link job (status "downloading") and start its download.
 
     Mirrors _start_job's registry entry; the filename is a placeholder
@@ -1181,10 +1193,12 @@ def _create_url_job(url: str, background_tasks: BackgroundTasks,
                         "translate": translate,
                         "translate_lang": translate_lang,
                         "send_to_telegram": send_to_telegram,
-                        "exam_questions_spec": exam_questions_spec}
+                        "exam_questions_spec": exam_questions_spec,
+                        "ocr_engine": normalize_engine(ocr_engine)}
     _save_job_meta(job_id)
     background_tasks.add_task(_run_url_extraction, job_id, url,
-                              custom_provider, preset_api_key, ai_providers)
+                              custom_provider, preset_api_key, ai_providers,
+                              normalize_engine(ocr_engine))
     return job_id
 
 
@@ -1252,7 +1266,8 @@ async def extract_url_endpoint(payload: UrlRequest,
                              preset_api_key=preset_api_key,
                              ai_providers=providers,
                              send_to_telegram=payload.send_to_telegram,
-                             exam_questions_spec=exam_spec)
+                             exam_questions_spec=exam_spec,
+                             ocr_engine=payload.ocr_engine)
     return {"job_id": job_id}
 
 
@@ -1421,6 +1436,7 @@ async def job_status(job_id: str):
             "exam_questions": job.get("exam_questions"),
             "inbook_questions": job.get("inbook_questions"),
             "interactive": job.get("interactive", True),
+            "ocr_engine": job.get("ocr_engine", "tesseract"),
             "ai": job.get("ai"),
             "translation": job.get("translation")}
 

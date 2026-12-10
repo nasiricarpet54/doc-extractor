@@ -36,7 +36,8 @@ Design (v1, updated for the book-rebuild requirements):
   and shrunk past non-label text at its edges, so the render holds the
   chart's graphics only.
 - SCANNED PAGES: a page with < 20 chars of extractable text is rendered at
-  300 DPI, OCR'd (Tesseract fas+eng, blocks marked ocr:true) and the render
+  300 DPI, OCR'd (Tesseract fas+eng by default, or Ketab OCR when the job
+  asks for engine "ketab" — see app/extract/ketab.py) and the render
   itself is saved as an efficient JPEG so the page image is not lost.
 """
 
@@ -236,24 +237,32 @@ def _group_ocr_lines(raw: list[dict], page_lang: str) -> list[dict]:
 
 
 def _ocr_page(page: pymupdf.Page, out_dir: Path,
-              img_counter: list[int]) -> tuple[list[dict], dict | None, str, int, float]:
+              img_counter: list[int],
+              ocr_engine: str = "tesseract") -> tuple[list[dict], dict | None, str, int, float, str]:
     """OCR one scanned page: render ONCE at 300 DPI, read it, save the
     render as an efficient JPEG from the same pixels.
 
+    ``ocr_engine`` is "tesseract" (default) or "ketab". With "ketab" the
+    page is read with the Ketab OCR book pipeline (see app/extract/ketab.py:
+    more accurate Persian, ~12-22 s/page here); an empty result or any
+    Ketab failure falls back to Tesseract, so a Ketab failure never
+    ships an empty page.
+
     Returns (blocks, render_record, status, word_count,
-    plausible_fraction). status is 'ok' when text was found, 'empty'
-    when tesseract found nothing even after a second attempt with
-    sparse-text segmentation (--psm 11). plausible_fraction is the
-    share of raw OCR tokens that look like real words — near 1.0 for
-    a text page, ~0.2 when tesseract is reading a map/diagram. A page
-    that yields no text is never silently image-only: the caller adds
-    a Persian notice block for it.
+    plausible_fraction, engine_used). status is 'ok' when text was found,
+    'empty' when neither engine found anything (Tesseract gets a second
+    attempt with sparse-text segmentation, --psm 11). plausible_fraction
+    is the share of raw OCR tokens that look like real words — near 1.0
+    for a text page, ~0.2 when the engine is reading a map/diagram. A
+    page that yields no text is never silently image-only: the caller
+    adds a Persian notice block for it.
     """
     pix = page.get_pixmap(dpi=OCR_DPI)
     tmp: Path | None = None
     proc: Path | None = None
     render = None
     flat = ""
+    engine_used = "tesseract"
     try:
         from PIL import Image
         if pix.n > 3:
@@ -270,7 +279,15 @@ def _ocr_page(page: pymupdf.Page, out_dir: Path,
             pix.save(tf.name)
             tmp = Path(tf.name)
         proc = _preprocess_for_ocr(tmp)
-        raw = _run_tesseract_tsv(proc, "fas+eng", "6")
+        raw: list[dict] = []
+        from .ketab import normalize_engine, run_ketab_page_safe
+
+        if normalize_engine(ocr_engine) == "ketab":
+            raw = run_ketab_page_safe(img, f"page-{page.number + 1}")
+            if raw:
+                engine_used = "ketab"
+        if not raw:
+            raw = _run_tesseract_tsv(proc, "fas+eng", "6")
         flat = " ".join(b["text"] for b in raw)
         blocks = _group_ocr_lines(raw, detect_lang(flat))
         if not blocks and count_words(flat) < 20:
@@ -284,13 +301,13 @@ def _ocr_page(page: pymupdf.Page, out_dir: Path,
         words = sum(count_words(b["text"]) for b in blocks)
         status = "ok" if blocks else "empty"
     except Exception:
-        return [], render, "empty", 0, 0.0
+        return [], render, "empty", 0, 0.0, engine_used
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
         if proc is not None and proc != tmp:
             proc.unlink(missing_ok=True)
-    return blocks, render, status, words, ocr_plausible_fraction(flat)
+    return blocks, render, status, words, ocr_plausible_fraction(flat), engine_used
 
 
 # ---------------------------------------------------------------- text / tables
@@ -1448,8 +1465,13 @@ def _drop_repeated_margin_lines(result: dict) -> int:
     return dropped
 
 
-def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
-    """Extract a PDF into the v1 JSON structure. out_dir holds images/."""
+def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
+                ocr_engine: str = "tesseract") -> dict:
+    """Extract a PDF into the v1 JSON structure. out_dir holds images/.
+
+    ``ocr_engine`` is "tesseract" (default) or "ketab" — it only affects
+    scanned pages (see _ocr_page); born-digital pages never touch OCR.
+    """
     images_dir = out_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     doc = pymupdf.open(path)
@@ -1637,8 +1659,8 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
 
         # --- text (or OCR when the page is effectively empty)
         if len(plain.strip()) < OCR_MIN_CHARS:
-            ocr_blocks, render, ocr_status, ocr_words, ocr_plausible = _ocr_page(
-                page, images_dir, img_counter)
+            ocr_blocks, render, ocr_status, ocr_words, ocr_plausible, ocr_engine_used = _ocr_page(
+                page, images_dir, img_counter, ocr_engine)
             embedded = sum(1 for b in blocks if b.get("type") == "image")
             if ocr_status == "ok" and embedded > 0 and ocr_plausible < 0.4:
                 # a diagram/map/photo page: tesseract read the graphics
@@ -1650,7 +1672,8 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None) -> dict:
                 ocr_blocks = []
                 ocr_words = 0
                 ocr_status = "skipped"
-            page_ocr = {"status": ocr_status, "words": ocr_words}
+            page_ocr = {"status": ocr_status, "words": ocr_words,
+                        "engine": ocr_engine_used}
             blocks.extend(ocr_blocks)
             total_words += sum(count_words(b["text"]) for b in ocr_blocks)
             if render:

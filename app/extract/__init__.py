@@ -26,13 +26,18 @@ EXTRACTORS = {
 SUPPORTED = sorted(EXTRACTORS)
 
 
-def extract_file(path: Path, out_dir: Path, progress_cb=None) -> dict:
+def extract_file(path: Path, out_dir: Path, progress_cb=None,
+                 ocr_engine: str = "tesseract") -> dict:
     ext = path.suffix.lower()
     if ext not in EXTRACTORS:
         raise ValueError(f"Unsupported file type: {ext or '(none)'} — "
                          f"supported: {', '.join(SUPPORTED)}")
     _, fn = EXTRACTORS[ext]
-    result = fn(path, out_dir, progress_cb)
+    if ext == ".pdf":
+        # only the PDF extractor OCRs scanned pages
+        result = fn(path, out_dir, progress_cb, ocr_engine=ocr_engine)
+    else:
+        result = fn(path, out_dir, progress_cb)
     # strict pagination: every block carries its page number explicitly
     for page in result["pages"]:
         for b in page["blocks"]:
