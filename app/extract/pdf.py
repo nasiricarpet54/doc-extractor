@@ -39,6 +39,12 @@ Design (v1, updated for the book-rebuild requirements):
   300 DPI, OCR'd (Tesseract fas+eng by default, or Ketab OCR when the job
   asks for engine "ketab" — see app/extract/ketab.py) and the render
   itself is saved as an efficient JPEG so the page image is not lost.
+  The same OCR path runs when ONE embedded image covers >= 70% of the
+  page (a scanned page embedded in a born-digital PDF): its text is
+  read from the image instead of the jumbled text layer, but only when
+  the OCR finds substantial plausible text — a full-page photo keeps
+  its text layer. A text-bearing image is never treated as just a
+  picture: its text is read.
 """
 
 from __future__ import annotations
@@ -64,6 +70,18 @@ from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
 OCR_MIN_CHARS = 20
 OCR_DPI = 300
 OCR_JPEG_QUALITY = 82
+# A page whose content is (nearly) one big image — e.g. a scanned page
+# embedded in a born-digital PDF — is an IMAGE page even when it
+# carries a text layer: the layer is often jumbled (wrong reading
+# order) while the image holds the clean text (C405 p.50: a full-page
+# "معما و سرگرمی" image, 84% of the page, whose text layer scrambles
+# the knot exercise while Ketab reads it perfectly). When one embedded
+# image covers at least this much of the page, the page is OCR'd and
+# the OCR text replaces the text layer — but only when the OCR finds
+# substantial plausible text (a full-page photo keeps its text layer).
+DOMINANT_IMAGE_COVER = 0.7
+IMAGE_TEXT_MIN_WORDS = 10
+IMAGE_TEXT_MIN_PLAUSIBLE = 0.5
 # an image smaller than this is dust/decoration, not a real picture
 MIN_IMAGE_PIXELS = 1024
 MIN_IMAGE_SIDE = 16
@@ -234,6 +252,120 @@ def _group_ocr_lines(raw: list[dict], page_lang: str) -> list[dict]:
                 b["style"]["align"] = fix_align_side_only(
                     b["style"]["align"], b["lang"])
     return blocks
+
+
+def _dominant_image(page: pymupdf.Page) -> tuple[float, int | None, list[float] | None]:
+    """The single embedded image covering the most of the page.
+
+    Returns (cover_fraction, xref, placement_rect_in_points) — the
+    rect is clipped to the page. (0.0, None, None) when the page has
+    no images. A scanned page embedded in a born-digital PDF covers
+    ~0.8-1.0; a photo or diagram on a text page covers far less.
+    """
+    try:
+        pw, ph = page.rect.width, page.rect.height
+        page_area = pw * ph
+        if page_area <= 0:
+            return 0.0, None, None
+        best = 0.0
+        best_xref: int | None = None
+        best_rect: list[float] | None = None
+        for img in page.get_images(full=True):
+            for r in page.get_image_rects(img[0]):
+                x0, y0 = max(r.x0, 0.0), max(r.y0, 0.0)
+                x1, y1 = min(r.x1, pw), min(r.y1, ph)
+                area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+                if area / page_area > best:
+                    best = area / page_area
+                    best_xref = img[0]
+                    best_rect = [x0, y0, x1, y1]
+        return best, best_xref, best_rect
+    except Exception:
+        return 0.0, None, None
+
+
+def _dominant_image_cover(page: pymupdf.Page) -> float:
+    """Largest fraction of the page covered by ONE embedded image."""
+    return _dominant_image(page)[0]
+
+
+def _ocr_image(image_path: Path, placement: list[float],
+               ocr_engine: str = "tesseract",
+               label: str = "image") -> tuple[list[dict], str, int, float, str]:
+    """OCR one embedded image (a dominant image page): read the image
+    itself, not the page render.
+
+    On the page render, Ketab's layout calls the image's text figure
+    text and drops it (OUT_OF_FLOW), so a dominant image page OCR'd
+    from the render comes back nearly empty — the standalone
+    Ketab/Tesseract runs on C405 p.50's image read it cleanly and in
+    order, while the render path returned the jumbled text layer.
+    Reading the image itself treats its text as body text.
+
+    ``placement`` is the image's rect on the page in points; each OCR
+    line's bbox (image pixels) is mapped into it, then expressed in
+    the 300-DPI render-pixel space _group_ocr_lines expects.
+
+    Returns (blocks, status, word_count, plausible_fraction,
+    engine_used). No render record: the embedded image itself is
+    already saved as the page's picture.
+    """
+    proc: Path | None = None
+    try:
+        from PIL import Image
+        from .ketab import normalize_engine, run_ketab_page_safe
+        img = Image.open(image_path).convert("RGB")
+        iw, ih = img.size
+        if iw <= 0 or ih <= 0:
+            return [], "empty", 0, 0.0, "tesseract"
+        px0, py0, px1, py1 = placement
+        pw_pt, ph_pt = px1 - px0, py1 - py0
+        if pw_pt <= 0 or ph_pt <= 0:
+            return [], "empty", 0, 0.0, "tesseract"
+        k = OCR_DPI / 72.0
+
+        def _map(raw: list[dict]) -> list[dict]:
+            out = []
+            for b in raw:
+                x0, y0, x1, y1 = b["bbox_px"]
+                out.append({**b, "bbox_px": [
+                    (px0 + x0 / iw * pw_pt) * k,
+                    (py0 + y0 / ih * ph_pt) * k,
+                    (px0 + x1 / iw * pw_pt) * k,
+                    (py0 + y1 / ih * ph_pt) * k,
+                ]})
+            return out
+
+        engine_used = "tesseract"
+        raw: list[dict] = []
+        if normalize_engine(ocr_engine) == "ketab":
+            raw = run_ketab_page_safe(img, label)
+            if raw:
+                engine_used = "ketab"
+        if not raw:
+            proc = _preprocess_for_ocr(image_path)
+            raw = _run_tesseract_tsv(proc, "fas+eng", "6")
+        flat = " ".join(b["text"] for b in raw)
+        blocks = _group_ocr_lines(_map(raw), detect_lang(flat))
+        if not blocks and count_words(flat) < 20:
+            # psm 6 found almost nothing: try sparse-text segmentation
+            if proc is None:
+                proc = _preprocess_for_ocr(image_path)
+            raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+            flat = " ".join(b["text"] for b in raw)
+            blocks = _group_ocr_lines(_map(raw), detect_lang(flat))
+        words = sum(count_words(b["text"]) for b in blocks)
+        status = "ok" if blocks else "empty"
+        return blocks, status, words, ocr_plausible_fraction(flat), engine_used
+    except Exception:
+        return [], "empty", 0, 0.0, "tesseract"
+    finally:
+        # _preprocess_for_ocr writes a sibling temp file; remove it
+        try:
+            if proc is not None and proc != image_path:
+                proc.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _ocr_page(page: pymupdf.Page, out_dir: Path,
@@ -1657,10 +1789,50 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
                            "format": "png", "original": False, "source": "vector"})
             blocks.append(b)
 
-        # --- text (or OCR when the page is effectively empty)
-        if len(plain.strip()) < OCR_MIN_CHARS:
-            ocr_blocks, render, ocr_status, ocr_words, ocr_plausible, ocr_engine_used = _ocr_page(
-                page, images_dir, img_counter, ocr_engine)
+        # --- text (or OCR when the page is effectively empty — or when
+        # it is really an image page: one big image holding the text,
+        # whose text layer is jumbled)
+        dominant_cover, dominant_xref, dominant_rect = _dominant_image(page)
+        thin_text = len(plain.strip()) < OCR_MIN_CHARS
+        ocr_blocks: list[dict] = []
+        render = None
+        ocr_status = ""
+        ocr_words = 0
+        ocr_plausible = 0.0
+        ocr_engine_used = "tesseract"
+        # lazy import (ketab-ocr is an optional dependency)
+        from .ketab import normalize_engine
+        if thin_text or dominant_cover >= DOMINANT_IMAGE_COVER:
+            # A dominant image page is read from the image itself, but
+            # only for Ketab (see _ocr_image): on the page render, Ketab
+            # drops the image's text as figure text. Tesseract reads the
+            # page render instead — on the raw embedded image its output
+            # is worse (garbage tokens, lost words), and the render is
+            # also saved as the ocr-render picture. The embedded-images
+            # pass above saved the image; when it is missing, fall back
+            # to the render for either engine.
+            dom_rec = by_xref.get(dominant_xref) if dominant_xref is not None else None
+            if (dominant_cover >= DOMINANT_IMAGE_COVER and dom_rec is not None
+                    and dominant_rect is not None
+                    and normalize_engine(ocr_engine) == "ketab"):
+                (ocr_blocks, ocr_status, ocr_words, ocr_plausible,
+                 ocr_engine_used) = _ocr_image(
+                    images_dir / dom_rec["filename"], dominant_rect, ocr_engine,
+                    label=f"page-{page_no}-image")
+                render = None
+            else:
+                ocr_blocks, render, ocr_status, ocr_words, ocr_plausible, ocr_engine_used = _ocr_page(
+                    page, images_dir, img_counter, ocr_engine)
+        # OCR text wins when the page has (almost) no text layer, or
+        # when a dominant image OCR'd into substantial plausible text
+        # (the image IS the page's content; the layer is jumbled).
+        # Otherwise the text layer wins (a full-page photo keeps it).
+        use_ocr = thin_text or (
+            dominant_cover >= DOMINANT_IMAGE_COVER
+            and ocr_status == "ok"
+            and ocr_words >= IMAGE_TEXT_MIN_WORDS
+            and ocr_plausible >= IMAGE_TEXT_MIN_PLAUSIBLE)
+        if use_ocr:
             embedded = sum(1 for b in blocks if b.get("type") == "image")
             if ocr_status == "ok" and embedded > 0 and ocr_plausible < 0.4:
                 # a diagram/map/photo page: tesseract read the graphics
@@ -1674,6 +1846,10 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
                 ocr_status = "skipped"
             page_ocr = {"status": ocr_status, "words": ocr_words,
                         "engine": ocr_engine_used}
+            if not thin_text:
+                # the OCR text replaced a jumbled text layer because one
+                # big image holds this page's content (see above)
+                page_ocr["image_page"] = True
             blocks.extend(ocr_blocks)
             total_words += sum(count_words(b["text"]) for b in ocr_blocks)
             if render:
@@ -1696,6 +1872,13 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
                     "style": make_style(font_size=13, align="center"),
                 })
         else:
+            if render:
+                # OCR ran (a dominant-image page) but its text was not
+                # used — a photo/map/diagram page, so the text layer
+                # wins. _ocr_page already wrote the render to disk, and
+                # it is not part of the output: remove it so the images
+                # directory matches result["images"] exactly.
+                (images_dir / render["filename"]).unlink(missing_ok=True)
             # rebuild the lines against the REAL tables only, so chart
             # labels no longer fall inside a phantom table's bbox (and
             # vanish from the text entirely)
