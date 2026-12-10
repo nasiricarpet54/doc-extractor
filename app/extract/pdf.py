@@ -36,9 +36,10 @@ Design (v1, updated for the book-rebuild requirements):
   and shrunk past non-label text at its edges, so the render holds the
   chart's graphics only.
 - SCANNED PAGES: a page with < 20 chars of extractable text is rendered at
-  300 DPI, OCR'd (Tesseract fas+eng by default, or Ketab OCR when the job
-  asks for engine "ketab" — see app/extract/ketab.py) and the render
-  itself is saved as an efficient JPEG so the page image is not lost.
+  300 DPI, OCR'd (Tesseract fas+eng by default, Ketab OCR when the job
+  asks for engine "ketab", or BOTH when it asks for "dual" — see
+  app/extract/dual_ocr.py) and the render itself is saved as an
+  efficient JPEG so the page image is not lost.
   The same OCR path runs when ONE embedded image covers >= 70% of the
   page (a scanned page embedded in a born-digital PDF): its text is
   read from the image instead of the jumbled text layer, but only when
@@ -66,6 +67,10 @@ from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
                      ocr_plausible_fraction, paragraph_align,
                      repair_persian_zwnj, rgb_int_to_hex, to_subscript,
                      to_superscript, visual_line_to_logical)
+# Dual-engine OCR helpers (reading-order sort, clean/merge, compare):
+# app/extract/dual_ocr.py imports only .common, so no cycle.
+from .dual_ocr import (_sort_lines_reading_order, _x_overlap,
+                       compare_readings, merge_lines_to_blocks)
 
 OCR_MIN_CHARS = 20
 OCR_DPI = 300
@@ -190,68 +195,13 @@ def _group_ocr_lines(raw: list[dict], page_lang: str) -> list[dict]:
     a paragraph when the vertical gap is small and the lines share the
     text column. Garbage lines (watermarks, symbol noise, short Latin
     fragments on a Persian page) are dropped.
+
+    Implemented as clean_ocr_lines + merge_lines_to_blocks (see
+    app/extract/dual_ocr.py) so the dual-engine path uses exactly the
+    same cleaning and merging — behaviour unchanged.
     """
-    lines: list[dict] = []
-    for b in raw:
-        x0, y0, x1, y1 = [v * 72.0 / OCR_DPI for v in b["bbox_px"]]
-        text = clean_text(normalize_text(b["text"]))
-        if not text:
-            continue
-        if is_garbage_ocr_line(text, page_lang):
-            continue
-        if is_low_quality_ocr_line(text, b.get("conf", 100.0)):
-            continue
-        lang = detect_lang(text)
-        text = normalize_digits(text, lang)
-        text = normalize_math_operators(text)
-        text = repair_persian_zwnj(text)
-        if not text.strip():
-            continue
-        lines.append({"text": text, "bbox": [round(v, 1) for v in (x0, y0, x1, y1)],
-                      "lang": lang})
-    if not lines:
-        return []
-    lines = _sort_lines_reading_order(
-        [{**ln, "size": ln["bbox"][3] - ln["bbox"][1]} for ln in lines])
-    blocks: list[dict] = []
-    for ln in lines:
-        if blocks and blocks[-1]["type"] == "text":
-            prev = blocks[-1]
-            gap = ln["bbox"][1] - prev["bbox"][3]
-            if gap < max(8.0, 0.9 * (ln["bbox"][3] - ln["bbox"][1])) and \
-                    _x_overlap(ln["bbox"], prev["bbox"]) >= 0.3:
-                prev["text"] += "\n" + ln["text"]
-                prev["bbox"] = [min(prev["bbox"][0], ln["bbox"][0]),
-                                min(prev["bbox"][1], ln["bbox"][1]),
-                                max(prev["bbox"][2], ln["bbox"][2]),
-                                max(prev["bbox"][3], ln["bbox"][3])]
-                prev["_langs"].append(ln["lang"])
-                continue
-        blocks.append({"type": "text", "text": ln["text"], "bbox": ln["bbox"],
-                       "lang": ln["lang"], "ocr": True, "_langs": [ln["lang"]]})
-    for b in blocks:
-        langs = b.pop("_langs")
-        b["lang"] = "fa" if langs.count("fa") >= langs.count("en") else "en"
-        est_size = round((b["bbox"][3] - b["bbox"][1]) / 1.2, 1)
-        n_lines = b["text"].count("\n") + 1
-        align = "right" if b["lang"] == "fa" else "left"
-        # multi-line OCR paragraphs are justified, like print paragraphs
-        if n_lines > 1:
-            align = "justify"
-        b["style"] = make_style(
-            font_size=est_size if est_size > 0 else None, align=align)
-    if blocks:
-        col_x0 = min(b["bbox"][0] for b in blocks)
-        col_x1 = max(b["bbox"][2] for b in blocks)
-        for b in blocks:
-            # geometry refines the side only when it clearly disagrees
-            geo = detect_align(b["bbox"][0], b["bbox"][2], col_x0, col_x1)
-            if geo == "center":
-                b["style"]["align"] = "center"
-            else:
-                b["style"]["align"] = fix_align_side_only(
-                    b["style"]["align"], b["lang"])
-    return blocks
+    from .dual_ocr import clean_ocr_lines, merge_lines_to_blocks
+    return merge_lines_to_blocks(clean_ocr_lines(raw, page_lang))
 
 
 def _dominant_image(page: pymupdf.Page) -> tuple[float, int | None, list[float] | None]:
@@ -289,9 +239,40 @@ def _dominant_image_cover(page: pymupdf.Page) -> float:
     return _dominant_image(page)[0]
 
 
+def _dual_blocks(ketab_raw: list[dict], tess_raw: list[dict]
+                 ) -> tuple[list[dict], dict | None, str, str]:
+    """Build blocks from BOTH engines' raw OCR lines (same input space).
+
+    Returns (blocks, detail, flat, engine_used). When both engines
+    produced lines, the readings are reconciled (agreement accepted,
+    disagreement flagged with both readings, Ketab primary) and
+    engine_used is "dual". When only one produced lines, that engine's
+    lines are used and detail records the honest degradation
+    (degraded=True, engines_used=[that engine]). When neither produced
+    lines, blocks is [] and engine_used is "dual" (requested, both
+    empty). ``flat`` is the union raw text, used for the word-count /
+    plausible-fraction checks exactly like the single-engine path.
+    """
+    lang = detect_lang(" ".join(b["text"] for b in (ketab_raw + tess_raw)))
+    if ketab_raw and tess_raw:
+        consensus, detail = compare_readings(ketab_raw, tess_raw, lang)
+        blocks = merge_lines_to_blocks(consensus)
+        return (blocks, detail,
+                " ".join(b["text"] for b in (ketab_raw + tess_raw)), "dual")
+    raw = ketab_raw or tess_raw
+    engine_used = ("ketab" if ketab_raw else
+                   "tesseract" if tess_raw else "dual")
+    detail = {"engines_used": [engine_used] if raw else [],
+              "primary": engine_used, "degraded": True,
+              "agreement": {"lines": 0, "agreed": 0, "disagreed": 0},
+              "disagreements": []}
+    blocks = _group_ocr_lines(raw, lang) if raw else []
+    return blocks, detail, " ".join(b["text"] for b in raw), engine_used
+
+
 def _ocr_image(image_path: Path, placement: list[float],
                ocr_engine: str = "tesseract",
-               label: str = "image") -> tuple[list[dict], str, int, float, str]:
+               label: str = "image") -> tuple[list[dict], str, int, float, str, dict | None]:
     """OCR one embedded image (a dominant image page): read the image
     itself, not the page render.
 
@@ -307,8 +288,9 @@ def _ocr_image(image_path: Path, placement: list[float],
     the 300-DPI render-pixel space _group_ocr_lines expects.
 
     Returns (blocks, status, word_count, plausible_fraction,
-    engine_used). No render record: the embedded image itself is
-    already saved as the page's picture.
+    engine_used, dual_detail). dual_detail is the reconciliation record
+    (see _dual_blocks) in "dual" mode, else None. No render record:
+    the embedded image itself is already saved as the page's picture.
     """
     proc: Path | None = None
     try:
@@ -317,11 +299,11 @@ def _ocr_image(image_path: Path, placement: list[float],
         img = Image.open(image_path).convert("RGB")
         iw, ih = img.size
         if iw <= 0 or ih <= 0:
-            return [], "empty", 0, 0.0, "tesseract"
+            return [], "empty", 0, 0.0, "tesseract", None
         px0, py0, px1, py1 = placement
         pw_pt, ph_pt = px1 - px0, py1 - py0
         if pw_pt <= 0 or ph_pt <= 0:
-            return [], "empty", 0, 0.0, "tesseract"
+            return [], "empty", 0, 0.0, "tesseract", None
         k = OCR_DPI / 72.0
 
         def _map(raw: list[dict]) -> list[dict]:
@@ -337,28 +319,41 @@ def _ocr_image(image_path: Path, placement: list[float],
             return out
 
         engine_used = "tesseract"
-        raw: list[dict] = []
-        if normalize_engine(ocr_engine) == "ketab":
-            raw = run_ketab_page_safe(img, label)
-            if raw:
-                engine_used = "ketab"
-        if not raw:
+        detail: dict | None = None
+        if normalize_engine(ocr_engine) == "dual":
+            k_raw = run_ketab_page_safe(img, label)
             proc = _preprocess_for_ocr(image_path)
-            raw = _run_tesseract_tsv(proc, "fas+eng", "6")
-        flat = " ".join(b["text"] for b in raw)
-        blocks = _group_ocr_lines(_map(raw), detect_lang(flat))
-        if not blocks and count_words(flat) < 20:
-            # psm 6 found almost nothing: try sparse-text segmentation
-            if proc is None:
+            t_raw = _run_tesseract_tsv(proc, "fas+eng", "6")
+            blocks, detail, flat, engine_used = _dual_blocks(
+                _map(k_raw), _map(t_raw))
+            if not blocks and count_words(flat) < 20:
+                # psm 6 found almost nothing: try sparse-text segmentation
+                t_raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+                blocks, detail, flat, engine_used = _dual_blocks(
+                    _map(k_raw), _map(t_raw))
+        else:
+            raw: list[dict] = []
+            if normalize_engine(ocr_engine) == "ketab":
+                raw = run_ketab_page_safe(img, label)
+                if raw:
+                    engine_used = "ketab"
+            if not raw:
                 proc = _preprocess_for_ocr(image_path)
-            raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+                raw = _run_tesseract_tsv(proc, "fas+eng", "6")
             flat = " ".join(b["text"] for b in raw)
             blocks = _group_ocr_lines(_map(raw), detect_lang(flat))
+            if not blocks and count_words(flat) < 20:
+                # psm 6 found almost nothing: try sparse-text segmentation
+                if proc is None:
+                    proc = _preprocess_for_ocr(image_path)
+                raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+                flat = " ".join(b["text"] for b in raw)
+                blocks = _group_ocr_lines(_map(raw), detect_lang(flat))
         words = sum(count_words(b["text"]) for b in blocks)
         status = "ok" if blocks else "empty"
-        return blocks, status, words, ocr_plausible_fraction(flat), engine_used
+        return blocks, status, words, ocr_plausible_fraction(flat), engine_used, detail
     except Exception:
-        return [], "empty", 0, 0.0, "tesseract"
+        return [], "empty", 0, 0.0, "tesseract", None
     finally:
         # _preprocess_for_ocr writes a sibling temp file; remove it
         try:
@@ -370,24 +365,28 @@ def _ocr_image(image_path: Path, placement: list[float],
 
 def _ocr_page(page: pymupdf.Page, out_dir: Path,
               img_counter: list[int],
-              ocr_engine: str = "tesseract") -> tuple[list[dict], dict | None, str, int, float, str]:
+              ocr_engine: str = "tesseract") -> tuple[list[dict], dict | None, str, int, float, str, dict | None]:
     """OCR one scanned page: render ONCE at 300 DPI, read it, save the
     render as an efficient JPEG from the same pixels.
 
-    ``ocr_engine`` is "tesseract" (default) or "ketab". With "ketab" the
-    page is read with the Ketab OCR book pipeline (see app/extract/ketab.py:
-    more accurate Persian, ~12-22 s/page here); an empty result or any
-    Ketab failure falls back to Tesseract, so a Ketab failure never
-    ships an empty page.
+    ``ocr_engine`` is "tesseract" (default), "ketab" or "dual". With
+    "ketab" the page is read with the Ketab OCR book pipeline (see
+    app/extract/ketab.py: more accurate Persian, ~12-22 s/page here);
+    an empty result or any Ketab failure falls back to Tesseract, so a
+    Ketab failure never ships an empty page. With "dual" both engines
+    read the page and their readings are reconciled (see _dual_blocks:
+    agreement accepted, disagreement flagged with both readings).
 
     Returns (blocks, render_record, status, word_count,
-    plausible_fraction, engine_used). status is 'ok' when text was found,
-    'empty' when neither engine found anything (Tesseract gets a second
-    attempt with sparse-text segmentation, --psm 11). plausible_fraction
-    is the share of raw OCR tokens that look like real words — near 1.0
-    for a text page, ~0.2 when the engine is reading a map/diagram. A
-    page that yields no text is never silently image-only: the caller
-    adds a Persian notice block for it.
+    plausible_fraction, engine_used, dual_detail). dual_detail is the
+    reconciliation record in "dual" mode, else None. status is 'ok'
+    when text was found, 'empty' when neither engine found anything
+    (Tesseract gets a second attempt with sparse-text segmentation,
+    --psm 11). plausible_fraction is the share of raw OCR tokens that
+    look like real words — near 1.0 for a text page, ~0.2 when the
+    engine is reading a map/diagram. A page that yields no text is
+    never silently image-only: the caller adds a Persian notice block
+    for it.
     """
     pix = page.get_pixmap(dpi=OCR_DPI)
     tmp: Path | None = None
@@ -395,6 +394,7 @@ def _ocr_page(page: pymupdf.Page, out_dir: Path,
     render = None
     flat = ""
     engine_used = "tesseract"
+    detail: dict | None = None
     try:
         from PIL import Image
         if pix.n > 3:
@@ -414,32 +414,44 @@ def _ocr_page(page: pymupdf.Page, out_dir: Path,
         raw: list[dict] = []
         from .ketab import normalize_engine, run_ketab_page_safe
 
-        if normalize_engine(ocr_engine) == "ketab":
-            raw = run_ketab_page_safe(img, f"page-{page.number + 1}")
-            if raw:
-                engine_used = "ketab"
-        if not raw:
-            raw = _run_tesseract_tsv(proc, "fas+eng", "6")
-        flat = " ".join(b["text"] for b in raw)
-        blocks = _group_ocr_lines(raw, detect_lang(flat))
-        if not blocks and count_words(flat) < 20:
-            # psm 6 found almost nothing readable: try sparse-text
-            # segmentation once before giving up (a real text page
-            # misread at psm 6; a diagram page yields many words and
-            # is not retried).
-            raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+        if normalize_engine(ocr_engine) == "dual":
+            k_raw = run_ketab_page_safe(img, f"page-{page.number + 1}")
+            t_raw = _run_tesseract_tsv(proc, "fas+eng", "6")
+            blocks, detail, flat, engine_used = _dual_blocks(k_raw, t_raw)
+            if not blocks and count_words(flat) < 20:
+                # psm 6 found almost nothing readable: try sparse-text
+                # segmentation once before giving up (a real text page
+                # misread at psm 6; a diagram page yields many words and
+                # is not retried).
+                t_raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+                blocks, detail, flat, engine_used = _dual_blocks(k_raw, t_raw)
+        else:
+            if normalize_engine(ocr_engine) == "ketab":
+                raw = run_ketab_page_safe(img, f"page-{page.number + 1}")
+                if raw:
+                    engine_used = "ketab"
+            if not raw:
+                raw = _run_tesseract_tsv(proc, "fas+eng", "6")
             flat = " ".join(b["text"] for b in raw)
             blocks = _group_ocr_lines(raw, detect_lang(flat))
+            if not blocks and count_words(flat) < 20:
+                # psm 6 found almost nothing readable: try sparse-text
+                # segmentation once before giving up (a real text page
+                # misread at psm 6; a diagram page yields many words and
+                # is not retried).
+                raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+                flat = " ".join(b["text"] for b in raw)
+                blocks = _group_ocr_lines(raw, detect_lang(flat))
         words = sum(count_words(b["text"]) for b in blocks)
         status = "ok" if blocks else "empty"
     except Exception:
-        return [], render, "empty", 0, 0.0, engine_used
+        return [], render, "empty", 0, 0.0, engine_used, None
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
         if proc is not None and proc != tmp:
             proc.unlink(missing_ok=True)
-    return blocks, render, status, words, ocr_plausible_fraction(flat), engine_used
+    return blocks, render, status, words, ocr_plausible_fraction(flat), engine_used, detail
 
 
 # ---------------------------------------------------------------- text / tables
@@ -1073,40 +1085,9 @@ def _line_style(ln: dict) -> dict:
             "align": ln.get("align", "left")}
 
 
-def _sort_lines_reading_order(lines: list[dict]) -> list[dict]:
-    """Order lines as they are read: top to bottom; within one visual
-    row band, right-to-left for RTL lines and left-to-right for Latin
-    lines (a two-column page reads column by column, not across)."""
-    if not lines:
-        return lines
-    med_size = _median([ln["size"] for ln in lines])
-    band_h = max(6.0, 0.5 * med_size)
-    ordered = sorted(lines, key=lambda ln: (ln["bbox"][1] + ln["bbox"][3]) / 2)
-    bands: list[list[dict]] = []
-    for ln in ordered:
-        cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
-        if bands:
-            bcy = sum((b["bbox"][1] + b["bbox"][3]) / 2 for b in bands[-1]) / len(bands[-1])
-            if abs(cy - bcy) <= band_h:
-                bands[-1].append(ln)
-                continue
-        bands.append([ln])
-    out: list[dict] = []
-    for band in bands:
-        fa = sum(len(ARABIC_LETTER.findall(b["text"])) for b in band)
-        lat = sum(len(re.findall(r"[A-Za-z]", b["text"])) for b in band)
-        if fa >= lat:
-            out.extend(sorted(band, key=lambda ln: -ln["bbox"][0]))
-        else:
-            out.extend(sorted(band, key=lambda ln: ln["bbox"][0]))
-    return out
-
-
-def _x_overlap(a: list[float], b: list[float]) -> float:
-    """Horizontal overlap of two bboxes as a fraction of the smaller width."""
-    ox = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-    w = min(a[2] - a[0], b[2] - b[0])
-    return ox / max(1.0, w)
+# _sort_lines_reading_order and _x_overlap moved to
+# app/extract/dual_ocr.py (imported at the top of this file); they are
+# re-exported from here so existing users keep working.
 
 
 def _group_lines(lines: list[dict], body_size: float,
@@ -1601,8 +1582,12 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
                 ocr_engine: str = "tesseract") -> dict:
     """Extract a PDF into the v1 JSON structure. out_dir holds images/.
 
-    ``ocr_engine`` is "tesseract" (default) or "ketab" — it only affects
-    scanned pages (see _ocr_page); born-digital pages never touch OCR.
+    ``ocr_engine`` is "tesseract" (default), "ketab" or "dual" — it
+    only affects scanned pages (see _ocr_page); born-digital pages
+    never touch OCR. With "dual" both engines read each OCR-needed
+    page and their readings are reconciled (agreement accepted,
+    disagreement flagged with both readings kept; see
+    app/extract/dual_ocr.py and QUEUE-extraction-pipeline.md).
     """
     images_dir = out_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
@@ -1633,6 +1618,8 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
     total_words = 0
     total_tables = 0
     total_labels = 0
+    total_disagreements = 0
+    total_dual_pages = 0
     skipped_masks = 0
     skipped_tiny = 0
     skipped_logos = 0
@@ -1800,6 +1787,7 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
         ocr_words = 0
         ocr_plausible = 0.0
         ocr_engine_used = "tesseract"
+        ocr_detail: dict | None = None
         # lazy import (ketab-ocr is an optional dependency)
         from .ketab import normalize_engine
         if thin_text or dominant_cover >= DOMINANT_IMAGE_COVER:
@@ -1810,18 +1798,21 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
             # is worse (garbage tokens, lost words), and the render is
             # also saved as the ocr-render picture. The embedded-images
             # pass above saved the image; when it is missing, fall back
-            # to the render for either engine.
+            # to the render for either engine. Dual mode reads the image
+            # itself too: Ketab is one of its engines, and the render
+            # path would drop the image's text for it.
             dom_rec = by_xref.get(dominant_xref) if dominant_xref is not None else None
             if (dominant_cover >= DOMINANT_IMAGE_COVER and dom_rec is not None
                     and dominant_rect is not None
-                    and normalize_engine(ocr_engine) == "ketab"):
+                    and normalize_engine(ocr_engine) in ("ketab", "dual")):
                 (ocr_blocks, ocr_status, ocr_words, ocr_plausible,
-                 ocr_engine_used) = _ocr_image(
+                 ocr_engine_used, ocr_detail) = _ocr_image(
                     images_dir / dom_rec["filename"], dominant_rect, ocr_engine,
                     label=f"page-{page_no}-image")
                 render = None
             else:
-                ocr_blocks, render, ocr_status, ocr_words, ocr_plausible, ocr_engine_used = _ocr_page(
+                (ocr_blocks, render, ocr_status, ocr_words, ocr_plausible,
+                 ocr_engine_used, ocr_detail) = _ocr_page(
                     page, images_dir, img_counter, ocr_engine)
         # OCR text wins when the page has (almost) no text layer, or
         # when a dominant image OCR'd into substantial plausible text
@@ -1846,6 +1837,21 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
                 ocr_status = "skipped"
             page_ocr = {"status": ocr_status, "words": ocr_words,
                         "engine": ocr_engine_used}
+            if ocr_detail is not None:
+                # dual mode: reconciliation record (agreement counts +
+                # both readings of every disagreed line)
+                page_ocr["dual"] = ocr_detail
+                total_disagreements += len(
+                    ocr_detail.get("disagreements") or [])
+                if len(ocr_detail.get("engines_used") or []) == 2:
+                    total_dual_pages += 1
+                # mark blocks that hold a disagreed line, so the review
+                # UI (pipeline step 2) can highlight them
+                for d in ocr_detail.get("disagreements") or []:
+                    for b in ocr_blocks:
+                        if b.get("type") in ("text", "heading") and b.get("bbox") \
+                                and _bboxes_overlap(b["bbox"], d["bbox"]):
+                            b["ocr_flagged"] = True
             if not thin_text:
                 # the OCR text replaced a jumbled text layer because one
                 # big image holds this page's content (see above)
@@ -1930,6 +1936,8 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
         "stats": {"pages": n_pages, "words": total_words,
                   "images": len(images), "tables": total_tables,
                   "labels_on_images": total_labels,
+                  "ocr_disagreements": total_disagreements,
+                  "ocr_dual_pages": total_dual_pages,
                   "images_skipped_masks": skipped_masks,
                   "images_skipped_tiny": skipped_tiny,
                   "images_skipped_logos": skipped_logos},

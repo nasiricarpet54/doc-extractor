@@ -19,9 +19,14 @@ page it took 307 s and returned NOTHING. The book pipeline
 boxes per line.
 
 Rules of this module (hybrid design):
-- opt-in only: the caller asks for engine "ketab"; anything else (or a
-  missing package) means Tesseract. The live default stays Tesseract
-  until a real-book pilot proves the switch.
+- opt-in only: the caller asks for engine "ketab" (or "dual", see
+  below); anything else (or a missing package) means Tesseract. The
+  live default stays Tesseract until a real-book pilot proves the switch.
+- "dual" runs BOTH engines on an OCR-needed page (see
+  app/extract/dual_ocr.py): agreement is accepted, disagreement is
+  flagged with both readings kept, and the accepted text for a
+  disagreed line is the Ketab reading. A missing/failed engine
+  degrades to the other one, honestly recorded.
 - a Ketab failure (import, model download, empty result) never raises
   here: the caller falls back to Tesseract. An empty page is a failure,
   not a result — a silently empty page must never ship.
@@ -45,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 ENGINE_TESSERACT = "tesseract"
 ENGINE_KETAB = "ketab"
+ENGINE_DUAL = "dual"
 
 # A line that is one digit repeated 5+ times and nothing else, e.g. the
 # watermark zone of a scanned page read as "5555555555". Real content is
@@ -55,8 +61,14 @@ _MODELS = None
 
 
 def normalize_engine(value: str | None) -> str:
-    """"ketab" stays "ketab"; anything else (including None) is Tesseract."""
-    return ENGINE_KETAB if (value or "").strip().lower() == ENGINE_KETAB else ENGINE_TESSERACT
+    """Engine names: "ketab" stays "ketab", "dual" stays "dual";
+    anything else (including None) is Tesseract (the default)."""
+    v = (value or "").strip().lower()
+    if v == ENGINE_KETAB:
+        return ENGINE_KETAB
+    if v == ENGINE_DUAL:
+        return ENGINE_DUAL
+    return ENGINE_TESSERACT
 
 
 def is_ketab_available() -> bool:
