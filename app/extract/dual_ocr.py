@@ -17,6 +17,14 @@ Rules (see ~/workspace/doc-extractor/QUEUE-extraction-pipeline.md):
   (see compare_readings' detail dict); an empty page is never shipped
   silently — the caller keeps its existing "empty" handling.
 
+Triple-engine OCR (added 2026-12-11, see app/extract/microscopy.py)
+extends the same idea to three engines (Ketab + Tesseract + Bina
+Microscopy): a line is accepted when >=2 engines read it identically;
+Ketab stays primary (its reading is accepted on disagreement when
+Ketab saw the line); Microscopy's known weakness with thousands
+separators (۷۰۰٬۰۰۰ read as ۷٬۰۰۰٬۰۰۰, an extra zero) is why a number
+disagreement is never auto-resolved. See compare_three_readings.
+
 The OCR line pipeline is split here so both engines share it exactly:
 ``clean_ocr_lines`` (clean + filter + reading-order sort) and
 ``merge_lines_to_blocks`` (paragraph merge). ``_group_ocr_lines`` in
@@ -268,6 +276,139 @@ def compare_readings(ketab_raw: list[dict], tesseract_raw: list[dict],
         "primary": "ketab",
         "degraded": False,
         "agreement": {"lines": len(pairs), "agreed": agreed,
+                      "disagreed": len(disagreements)},
+        "disagreements": disagreements,
+    }
+    if consensus:
+        consensus = _sort_lines_reading_order(consensus)
+    return consensus, detail
+
+
+def _align_triples(k_lines: list[dict], t_lines: list[dict],
+                   m_lines: list[dict]
+                   ) -> list[tuple[dict | None, dict | None, dict | None]]:
+    """Merge the three engines' cleaned lines into row triples.
+
+    Pairwise alignment first (the same row-band + horizontal-overlap
+    rule as align_line_pairs): ketab<->tesseract and
+    ketab<->microscopy, then tesseract-only lines against the
+    still-unused microscopy lines. Each line appears in at most one
+    triple; a line only one engine saw triples with None — itself a
+    disagreement.
+    """
+    pairs_kt = align_line_pairs(k_lines, t_lines)
+    pairs_km = align_line_pairs(k_lines, m_lines)
+    m_by_k: dict[int, dict] = {}
+    used_m: set[int] = set()
+    for k, m in pairs_km:
+        if k is not None and m is not None:
+            m_by_k[id(k)] = m
+            used_m.add(id(m))
+    triples: list[tuple[dict | None, dict | None, dict | None]] = []
+    t_only: list[dict] = []
+    for k, t in pairs_kt:
+        if k is not None:
+            triples.append((k, t, m_by_k.get(id(k))))
+        elif t is not None:
+            t_only.append(t)
+    m_unused = [m for m in m_lines if id(m) not in used_m]
+    for t, m in align_line_pairs(t_only, m_unused):
+        triples.append((None, t, m))
+    return triples
+
+
+def compare_three_readings(ketab_raw: list[dict], tesseract_raw: list[dict],
+                           microscopy_raw: list[dict],
+                           page_lang: str) -> tuple[list[dict], dict]:
+    """Reconcile the three engines' raw OCR lines for one page.
+
+    Same contract as compare_readings, with 2-of-3 voting:
+    - a line is accepted when >= 2 engines read it identically
+      (_same_text); the accepted text is the Ketab reading when Ketab
+      is among the agreers, else the majority reading.
+    - a line no two engines agree on (all differ, or seen by one
+      engine only) is kept and flagged with ALL readings; the accepted
+      text is the Ketab reading when Ketab saw the line, else the
+      primary engine's reading (see below).
+    - numbers are never auto-resolved: needs_review is True when any
+      reading contains a digit (via needs_human_review over every
+      pair of readings) — a human decides, never AI.
+    - primary is "ketab" when Ketab produced lines; otherwise the
+      present engine whose lines agreed most with the other engines
+      (ties break toward Tesseract, then Microscopy) — recorded so the
+      caller knows whose reading the disagreed lines carry.
+    - "degraded" is False here (this function reconciles whatever it
+      is given); the caller sets it when fewer than three engines ran.
+
+    Returns (consensus_lines, detail). consensus_lines are cleaned
+    lines in reading order, ready for merge_lines_to_blocks; detail is
+    the additive record stored on the page:
+    {"engines_used", "primary", "degraded", "agreement", "disagreements"}
+    — disagreements keep ALL THREE readings with their bbox.
+    """
+    k_lines = clean_ocr_lines(ketab_raw, page_lang)
+    t_lines = clean_ocr_lines(tesseract_raw, page_lang)
+    m_lines = clean_ocr_lines(microscopy_raw, page_lang)
+    triples = _align_triples(k_lines, t_lines, m_lines)
+    present = [name for name, raw in
+               (("ketab", ketab_raw), ("tesseract", tesseract_raw),
+                ("microscopy", microscopy_raw)) if raw]
+    agree_count = {"ketab": 0, "tesseract": 0, "microscopy": 0}
+    consensus: list[dict] = []
+    disagreements: list[dict] = []
+    agreed = 0
+    for k, t, m in triples:
+        readings = [("ketab", k), ("tesseract", t), ("microscopy", m)]
+        present_readings = [(name, ln) for name, ln in readings
+                            if ln is not None]
+        groups: dict[str, list[tuple[str, dict]]] = {}
+        for name, ln in present_readings:
+            groups.setdefault(" ".join(ln["text"].split()), []).append((name, ln))
+        best = max(groups.values(), key=len)
+        if len(best) >= 2:
+            agreed += 1
+            for name, _ln in best:
+                agree_count[name] += 1
+            names = {name for name, _ln in best}
+            if "ketab" in names:
+                consensus.append(k)
+            else:
+                # majority reading; Tesseract's line carries it (the
+                # Microscopy line only when Tesseract did not see it)
+                consensus.append(t if t is not None else m)
+            continue
+        # no majority: keep the line, flag it with ALL readings
+        accepted = k if k is not None else (t if t is not None else m)
+        consensus.append(accepted)
+        texts = {name: (ln["text"] if ln is not None else "")
+                 for name, ln in readings}
+        disagreements.append({
+            "bbox": accepted["bbox"],
+            "ketab": texts["ketab"],
+            "tesseract": texts["tesseract"],
+            "microscopy": texts["microscopy"],
+            "needs_review": (
+                needs_human_review(texts["ketab"], texts["tesseract"])
+                or needs_human_review(texts["ketab"], texts["microscopy"])
+                or needs_human_review(texts["tesseract"], texts["microscopy"])),
+        })
+    if "ketab" in present:
+        primary = "ketab"
+    elif "tesseract" in present and "microscopy" in present:
+        primary = ("tesseract"
+                   if agree_count["tesseract"] >= agree_count["microscopy"]
+                   else "microscopy")
+    elif "tesseract" in present:
+        primary = "tesseract"
+    elif "microscopy" in present:
+        primary = "microscopy"
+    else:
+        primary = "ketab"
+    detail = {
+        "engines_used": present,
+        "primary": primary,
+        "degraded": False,
+        "agreement": {"lines": len(triples), "agreed": agreed,
                       "disagreed": len(disagreements)},
         "disagreements": disagreements,
     }

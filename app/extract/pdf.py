@@ -37,8 +37,9 @@ Design (v1, updated for the book-rebuild requirements):
   chart's graphics only.
 - SCANNED PAGES: a page with < 20 chars of extractable text is rendered at
   300 DPI, OCR'd (Tesseract fas+eng by default, Ketab OCR when the job
-  asks for engine "ketab", or BOTH when it asks for "dual" — see
-  app/extract/dual_ocr.py) and the render itself is saved as an
+  asks for engine "ketab", BOTH when it asks for "dual", ALL THREE when
+  it asks for "triple" — see app/extract/dual_ocr.py and microscopy.py)
+  and the render itself is saved as an
   efficient JPEG so the page image is not lost.
   The same OCR path runs when ONE embedded image covers >= 70% of the
   page (a scanned page embedded in a born-digital PDF): its text is
@@ -70,7 +71,8 @@ from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
 # Dual-engine OCR helpers (reading-order sort, clean/merge, compare):
 # app/extract/dual_ocr.py imports only .common, so no cycle.
 from .dual_ocr import (_sort_lines_reading_order, _x_overlap,
-                       compare_readings, merge_lines_to_blocks)
+                       compare_readings, compare_three_readings,
+                       merge_lines_to_blocks)
 
 OCR_MIN_CHARS = 20
 OCR_DPI = 300
@@ -270,6 +272,68 @@ def _dual_blocks(ketab_raw: list[dict], tess_raw: list[dict]
     return blocks, detail, " ".join(b["text"] for b in raw), engine_used
 
 
+def _triple_blocks(ketab_raw: list[dict], tess_raw: list[dict],
+                   micro_raw: list[dict]
+                   ) -> tuple[list[dict], dict | None, str, str]:
+    """Build blocks from THREE engines' raw OCR lines (same input space).
+
+    Returns (blocks, detail, flat, engine_used). When all three engines
+    produced lines, the readings are reconciled with 2-of-3 voting
+    (see compare_three_readings: agreement accepted, disagreement
+    flagged with all three readings, Ketab primary) and engine_used
+    is "triple". When an engine failed (no lines), the remaining
+    engines are reconciled and the record is honest about it:
+    - Microscopy missing -> the Ketab+Tesseract pair is reconciled
+      with compare_readings and engine_used is "dual";
+    - Ketab missing -> the two remaining engines are reconciled with
+      compare_three_readings and engine_used is "dual"; primary is the
+      engine that agreed most (recorded in the detail);
+    - only one engine left -> its lines are used as-is.
+    In every degraded case detail["degraded"] is True and
+    engines_used lists exactly the engines that ran. When none
+    produced lines, blocks is [] and engine_used is "triple"
+    (requested, all empty). ``flat`` is the union raw text, used for
+    the word-count / plausible-fraction checks exactly like the
+    single-engine path.
+    """
+    lang = detect_lang(" ".join(b["text"] for b in
+                                (ketab_raw + tess_raw + micro_raw)))
+    present = [name for name, raw in
+               (("ketab", ketab_raw), ("tesseract", tess_raw),
+                ("microscopy", micro_raw)) if raw]
+    if len(present) == 3:
+        consensus, detail = compare_three_readings(
+            ketab_raw, tess_raw, micro_raw, lang)
+        blocks = merge_lines_to_blocks(consensus)
+        return (blocks, detail,
+                " ".join(b["text"] for b in
+                         (ketab_raw + tess_raw + micro_raw)), "triple")
+    if len(present) == 2 and set(present) == {"ketab", "tesseract"}:
+        consensus, detail = compare_readings(ketab_raw, tess_raw, lang)
+        detail["degraded"] = True
+        blocks = merge_lines_to_blocks(consensus)
+        return (blocks, detail,
+                " ".join(b["text"] for b in (ketab_raw + tess_raw)), "dual")
+    if len(present) == 2:
+        consensus, detail = compare_three_readings(
+            ketab_raw, tess_raw, micro_raw, lang)
+        detail["degraded"] = True
+        blocks = merge_lines_to_blocks(consensus)
+        return (blocks, detail,
+                " ".join(b["text"] for b in
+                         (ketab_raw + tess_raw + micro_raw)), "dual")
+    raw = ketab_raw or tess_raw or micro_raw
+    engine_used = ("ketab" if ketab_raw else
+                   "tesseract" if tess_raw else
+                   "microscopy" if micro_raw else "triple")
+    detail = {"engines_used": [engine_used] if raw else [],
+              "primary": engine_used, "degraded": True,
+              "agreement": {"lines": 0, "agreed": 0, "disagreed": 0},
+              "disagreements": []}
+    blocks = _group_ocr_lines(raw, lang) if raw else []
+    return blocks, detail, " ".join(b["text"] for b in raw), engine_used
+
+
 def _ocr_image(image_path: Path, placement: list[float],
                ocr_engine: str = "tesseract",
                label: str = "image") -> tuple[list[dict], str, int, float, str, dict | None]:
@@ -289,13 +353,15 @@ def _ocr_image(image_path: Path, placement: list[float],
 
     Returns (blocks, status, word_count, plausible_fraction,
     engine_used, dual_detail). dual_detail is the reconciliation record
-    (see _dual_blocks) in "dual" mode, else None. No render record:
+    (see _dual_blocks / _triple_blocks) in "dual" / "triple" mode, else
+    None. No render record:
     the embedded image itself is already saved as the page's picture.
     """
     proc: Path | None = None
     try:
         from PIL import Image
         from .ketab import normalize_engine, run_ketab_page_safe
+        from .microscopy import run_microscopy_page_safe
         img = Image.open(image_path).convert("RGB")
         iw, ih = img.size
         if iw <= 0 or ih <= 0:
@@ -320,7 +386,20 @@ def _ocr_image(image_path: Path, placement: list[float],
 
         engine_used = "tesseract"
         detail: dict | None = None
-        if normalize_engine(ocr_engine) == "dual":
+        eng = normalize_engine(ocr_engine)
+        if eng == "triple":
+            k_raw = run_ketab_page_safe(img, label)
+            proc = _preprocess_for_ocr(image_path)
+            t_raw = _run_tesseract_tsv(proc, "fas+eng", "6")
+            m_raw = run_microscopy_page_safe(img, label)
+            blocks, detail, flat, engine_used = _triple_blocks(
+                _map(k_raw), _map(t_raw), _map(m_raw))
+            if not blocks and count_words(flat) < 20:
+                # psm 6 found almost nothing: try sparse-text segmentation
+                t_raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+                blocks, detail, flat, engine_used = _triple_blocks(
+                    _map(k_raw), _map(t_raw), _map(m_raw))
+        elif eng == "dual":
             k_raw = run_ketab_page_safe(img, label)
             proc = _preprocess_for_ocr(image_path)
             t_raw = _run_tesseract_tsv(proc, "fas+eng", "6")
@@ -333,10 +412,14 @@ def _ocr_image(image_path: Path, placement: list[float],
                     _map(k_raw), _map(t_raw))
         else:
             raw: list[dict] = []
-            if normalize_engine(ocr_engine) == "ketab":
+            if eng == "ketab":
                 raw = run_ketab_page_safe(img, label)
                 if raw:
                     engine_used = "ketab"
+            elif eng == "microscopy":
+                raw = run_microscopy_page_safe(img, label)
+                if raw:
+                    engine_used = "microscopy"
             if not raw:
                 proc = _preprocess_for_ocr(image_path)
                 raw = _run_tesseract_tsv(proc, "fas+eng", "6")
@@ -369,17 +452,23 @@ def _ocr_page(page: pymupdf.Page, out_dir: Path,
     """OCR one scanned page: render ONCE at 300 DPI, read it, save the
     render as an efficient JPEG from the same pixels.
 
-    ``ocr_engine`` is "tesseract" (default), "ketab" or "dual". With
-    "ketab" the page is read with the Ketab OCR book pipeline (see
-    app/extract/ketab.py: more accurate Persian, ~12-22 s/page here);
-    an empty result or any Ketab failure falls back to Tesseract, so a
-    Ketab failure never ships an empty page. With "dual" both engines
-    read the page and their readings are reconciled (see _dual_blocks:
-    agreement accepted, disagreement flagged with both readings).
+    ``ocr_engine`` is "tesseract" (default), "ketab", "dual",
+    "microscopy" or "triple". With "ketab" the page is read with the
+    Ketab OCR book pipeline (see app/extract/ketab.py: more accurate
+    Persian, ~12-22 s/page here); an empty result or any Ketab failure
+    falls back to Tesseract, so a Ketab failure never ships an empty
+    page. With "dual" both engines read the page and their readings
+    are reconciled (see _dual_blocks: agreement accepted, disagreement
+    flagged with both readings). With "triple" all three engines read
+    the page and their readings are reconciled with 2-of-3 voting (see
+    _triple_blocks: agreement accepted, disagreement flagged with all
+    three readings, Ketab primary). With "microscopy" the page is read
+    with Bina Microscopy (see app/extract/microscopy.py), falling back
+    to Tesseract on empty/failure like the "ketab" branch.
 
     Returns (blocks, render_record, status, word_count,
     plausible_fraction, engine_used, dual_detail). dual_detail is the
-    reconciliation record in "dual" mode, else None. status is 'ok'
+    reconciliation record in "dual" / "triple" mode, else None. status is 'ok'
     when text was found, 'empty' when neither engine found anything
     (Tesseract gets a second attempt with sparse-text segmentation,
     --psm 11). plausible_fraction is the share of raw OCR tokens that
@@ -413,8 +502,24 @@ def _ocr_page(page: pymupdf.Page, out_dir: Path,
         proc = _preprocess_for_ocr(tmp)
         raw: list[dict] = []
         from .ketab import normalize_engine, run_ketab_page_safe
+        from .microscopy import run_microscopy_page_safe
 
-        if normalize_engine(ocr_engine) == "dual":
+        eng = normalize_engine(ocr_engine)
+        if eng == "triple":
+            k_raw = run_ketab_page_safe(img, f"page-{page.number + 1}")
+            t_raw = _run_tesseract_tsv(proc, "fas+eng", "6")
+            m_raw = run_microscopy_page_safe(img, f"page-{page.number + 1}")
+            blocks, detail, flat, engine_used = _triple_blocks(
+                k_raw, t_raw, m_raw)
+            if not blocks and count_words(flat) < 20:
+                # psm 6 found almost nothing readable: try sparse-text
+                # segmentation once before giving up (a real text page
+                # misread at psm 6; a diagram page yields many words and
+                # is not retried).
+                t_raw = _run_tesseract_tsv(proc, "fas+eng", "11")
+                blocks, detail, flat, engine_used = _triple_blocks(
+                    k_raw, t_raw, m_raw)
+        elif eng == "dual":
             k_raw = run_ketab_page_safe(img, f"page-{page.number + 1}")
             t_raw = _run_tesseract_tsv(proc, "fas+eng", "6")
             blocks, detail, flat, engine_used = _dual_blocks(k_raw, t_raw)
@@ -426,10 +531,14 @@ def _ocr_page(page: pymupdf.Page, out_dir: Path,
                 t_raw = _run_tesseract_tsv(proc, "fas+eng", "11")
                 blocks, detail, flat, engine_used = _dual_blocks(k_raw, t_raw)
         else:
-            if normalize_engine(ocr_engine) == "ketab":
+            if eng == "ketab":
                 raw = run_ketab_page_safe(img, f"page-{page.number + 1}")
                 if raw:
                     engine_used = "ketab"
+            elif eng == "microscopy":
+                raw = run_microscopy_page_safe(img, f"page-{page.number + 1}")
+                if raw:
+                    engine_used = "microscopy"
             if not raw:
                 raw = _run_tesseract_tsv(proc, "fas+eng", "6")
             flat = " ".join(b["text"] for b in raw)
@@ -1582,12 +1691,15 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
                 ocr_engine: str = "tesseract") -> dict:
     """Extract a PDF into the v1 JSON structure. out_dir holds images/.
 
-    ``ocr_engine`` is "tesseract" (default), "ketab" or "dual" — it
-    only affects scanned pages (see _ocr_page); born-digital pages
-    never touch OCR. With "dual" both engines read each OCR-needed
-    page and their readings are reconciled (agreement accepted,
-    disagreement flagged with both readings kept; see
-    app/extract/dual_ocr.py and QUEUE-extraction-pipeline.md).
+    ``ocr_engine`` is "tesseract" (default), "ketab", "dual",
+    "microscopy" or "triple" — it only affects scanned pages (see
+    _ocr_page); born-digital pages never touch OCR. With "dual" both
+    engines read each OCR-needed page and their readings are reconciled
+    (agreement accepted, disagreement flagged with both readings kept;
+    see app/extract/dual_ocr.py and QUEUE-extraction-pipeline.md).
+    With "triple" all three engines read each OCR-needed page and
+    their readings are reconciled with 2-of-3 voting (Ketab primary;
+    see compare_three_readings).
     """
     images_dir = out_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
@@ -1620,6 +1732,7 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
     total_labels = 0
     total_disagreements = 0
     total_dual_pages = 0
+    total_triple_pages = 0
     skipped_masks = 0
     skipped_tiny = 0
     skipped_logos = 0
@@ -1792,19 +1905,21 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
         from .ketab import normalize_engine
         if thin_text or dominant_cover >= DOMINANT_IMAGE_COVER:
             # A dominant image page is read from the image itself, but
-            # only for Ketab (see _ocr_image): on the page render, Ketab
-            # drops the image's text as figure text. Tesseract reads the
-            # page render instead — on the raw embedded image its output
-            # is worse (garbage tokens, lost words), and the render is
-            # also saved as the ocr-render picture. The embedded-images
-            # pass above saved the image; when it is missing, fall back
-            # to the render for either engine. Dual mode reads the image
-            # itself too: Ketab is one of its engines, and the render
-            # path would drop the image's text for it.
+            # only for Ketab / Microscopy (see _ocr_image): on the page
+            # render, Ketab drops the image's text as figure text.
+            # Tesseract reads the page render instead — on the raw
+            # embedded image its output is worse (garbage tokens, lost
+            # words), and the render is also saved as the ocr-render
+            # picture. The embedded-images pass above saved the image;
+            # when it is missing, fall back to the render for either
+            # engine. Dual and triple mode read the image itself too:
+            # Ketab is one of their engines, and the render path would
+            # drop the image's text for it.
             dom_rec = by_xref.get(dominant_xref) if dominant_xref is not None else None
             if (dominant_cover >= DOMINANT_IMAGE_COVER and dom_rec is not None
                     and dominant_rect is not None
-                    and normalize_engine(ocr_engine) in ("ketab", "dual")):
+                    and normalize_engine(ocr_engine) in (
+                        "ketab", "dual", "triple", "microscopy")):
                 (ocr_blocks, ocr_status, ocr_words, ocr_plausible,
                  ocr_engine_used, ocr_detail) = _ocr_image(
                     images_dir / dom_rec["filename"], dominant_rect, ocr_engine,
@@ -1838,13 +1953,15 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
             page_ocr = {"status": ocr_status, "words": ocr_words,
                         "engine": ocr_engine_used}
             if ocr_detail is not None:
-                # dual mode: reconciliation record (agreement counts +
-                # both readings of every disagreed line)
+                # dual/triple mode: reconciliation record (agreement
+                # counts + all readings of every disagreed line)
                 page_ocr["dual"] = ocr_detail
                 total_disagreements += len(
                     ocr_detail.get("disagreements") or [])
                 if len(ocr_detail.get("engines_used") or []) == 2:
                     total_dual_pages += 1
+                elif len(ocr_detail.get("engines_used") or []) == 3:
+                    total_triple_pages += 1
                 # mark blocks that hold a disagreed line, so the review
                 # UI (pipeline step 2) can highlight them
                 for d in ocr_detail.get("disagreements") or []:
@@ -1938,6 +2055,7 @@ def extract_pdf(path: Path, out_dir: Path, progress_cb=None,
                   "labels_on_images": total_labels,
                   "ocr_disagreements": total_disagreements,
                   "ocr_dual_pages": total_dual_pages,
+                  "ocr_triple_pages": total_triple_pages,
                   "images_skipped_masks": skipped_masks,
                   "images_skipped_tiny": skipped_tiny,
                   "images_skipped_logos": skipped_logos},

@@ -19,8 +19,9 @@ page it took 307 s and returned NOTHING. The book pipeline
 boxes per line.
 
 Rules of this module (hybrid design):
-- opt-in only: the caller asks for engine "ketab" (or "dual", see
-  below); anything else (or a missing package) means Tesseract. The
+- opt-in only: the caller asks for engine "ketab" (or "dual", or
+  "triple" — see app/extract/dual_ocr.py and microscopy.py);
+  anything else (or a missing package) means Tesseract. The
   live default stays Tesseract until a real-book pilot proves the switch.
 - "dual" runs BOTH engines on an OCR-needed page (see
   app/extract/dual_ocr.py): agreement is accepted, disagreement is
@@ -51,6 +52,8 @@ logger = logging.getLogger(__name__)
 ENGINE_TESSERACT = "tesseract"
 ENGINE_KETAB = "ketab"
 ENGINE_DUAL = "dual"
+ENGINE_MICROSCOPY = "microscopy"
+ENGINE_TRIPLE = "triple"
 
 # A line that is one digit repeated 5+ times and nothing else, e.g. the
 # watermark zone of a scanned page read as "5555555555". Real content is
@@ -61,13 +64,18 @@ _MODELS = None
 
 
 def normalize_engine(value: str | None) -> str:
-    """Engine names: "ketab" stays "ketab", "dual" stays "dual";
+    """Engine names: "ketab" stays "ketab", "dual" stays "dual",
+    "triple" stays "triple", "microscopy" stays "microscopy";
     anything else (including None) is Tesseract (the default)."""
     v = (value or "").strip().lower()
     if v == ENGINE_KETAB:
         return ENGINE_KETAB
     if v == ENGINE_DUAL:
         return ENGINE_DUAL
+    if v == ENGINE_TRIPLE:
+        return ENGINE_TRIPLE
+    if v == ENGINE_MICROSCOPY:
+        return ENGINE_MICROSCOPY
     return ENGINE_TESSERACT
 
 
