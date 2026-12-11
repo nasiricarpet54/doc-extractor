@@ -254,9 +254,13 @@ def parse_excel_questions(data: bytes, filename: str,
     or a cell is empty. Returns the exam-questions.json payload:
     {mode: "excel", grade, subject, chapter, source, questions,
     rejected, warnings, counts}. ``rejected`` entries carry the 1-based
-    Excel row number and the reason; ``warnings`` carry rows whose
-    difficulty was defaulted (AI unavailable) or whose chapter/grade/
-    subject fell back to the product defaults.
+    Excel row number and the reason; a row that parsed a stem + 4
+    options before being rejected (e.g. no correct answer) also
+    carries the parsed row data (question_text, options, chapter,
+    source_page, difficulty, explanation) so the Mini App can AI-answer
+    it later. ``warnings`` carry rows whose difficulty was defaulted
+    (AI unavailable) or whose chapter/grade/subject fell back to the
+    product defaults.
     """
     try:
         import openpyxl
@@ -350,7 +354,24 @@ def parse_excel_questions(data: bytes, filename: str,
             }
             err = validate_miniapp_question(q)
             if err:
-                rejected.append({"row": excel_row, "error": err})
+                entry = {"row": excel_row, "error": err}
+                if q_text.strip() and len(set(options)) == 4 \
+                        and all(o.strip() for o in options):
+                    # The row parsed a stem + 4 options but was
+                    # rejected (e.g. no correct answer): carry the
+                    # parsed text so the Mini App can AI-answer it
+                    # later instead of asking the user to retype it.
+                    # A row rejected for a missing stem/options keeps
+                    # the old two-field shape.
+                    entry.update({
+                        "question_text": q_text,
+                        "options": options,
+                        "chapter": chapter,
+                        "source_page": source_page,
+                        "difficulty": diff or "medium",
+                        "explanation": explanation,
+                    })
+                rejected.append(entry)
                 continue
             if diff is None:
                 q["_row"] = excel_row

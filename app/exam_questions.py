@@ -74,7 +74,7 @@ from pathlib import Path
 
 from .ai_generate import parse_json_response
 from .ai_provider import (AIProviderError, Provider, complete,
-                          complete_with_fallback)
+                          complete_any, complete_with_fallback)
 from .concepts import _is_chapter_heading, split_chapters
 
 logger = logging.getLogger(__name__)
@@ -1275,6 +1275,153 @@ def _explain_batch(provider: Provider | list[Provider] | None,
             expl = str(item.get("explanation") or "").strip()
             if expl:
                 out[num] = expl
+    return out
+
+
+_PROOFREAD_SYSTEM = (
+    "تو یک ویراستار دقیق زبان فارسی برای سوال‌های آزمون چهارگزینه‌ای "
+    "هستی. فقط اشتباه‌های املایی، نگارشی و تایپی را پیشنهاد بده؛ معنای "
+    "سوال و گزینه‌ها را تغییر نده. عددها و رقم‌ها را تغییر نده، مگر "
+    "اینکه آشکارا تایپی باشند."
+)
+
+_ANSWER_SYSTEM = (
+    "تو به سوال‌های چهارگزینه‌ای جواب می‌دهی. برای هر سوال فقط یکی از "
+    "حروف A یا B یا C یا D را برگردان. اگر از روی صورت سوال و گزینه‌ها "
+    "جواب قطعی درنمی‌آید، به‌جای حدس زدن مقدار null بگذار."
+)
+
+_PROOFREAD_FIELDS = ("stem", "option_a", "option_b", "option_c",
+                     "option_d")
+_ANSWER_LETTERS = ("A", "B", "C", "D")
+
+
+def _proofread_batch(provider_or_list, rows: list[dict]
+                     ) -> dict[int, list[dict]]:
+    """One AI call for up to 10 questions: spelling/grammar/typo fixes.
+
+    Returns {question_number: [suggestion, ...]} where a suggestion is
+    {field, original, suggested, reason} with field one of ``stem`` /
+    ``option_a``..``option_d``. A batch whose AI reply is not valid
+    JSON contributes nothing (the caller keeps the other batches). A
+    suggestion whose original/suggested text is empty is dropped; the
+    texts are otherwise returned exactly as the model wrote them —
+    digits are never normalized or rewritten here. When every provider
+    in a list fails, the all-fail reason is raised as
+    :class:`ExamQuestionsError` (the caller fails the whole call);
+    a single-provider failure is only logged and yields nothing.
+    Nothing is stored or logged here beyond the warning.
+    """
+    if provider_or_list is None or not rows:
+        return {}
+    wanted = {r["number"] for r in rows}
+    items = [{
+        "number": r["number"],
+        "question": r["question_text"],
+        "options": {"A": r["option_a"], "B": r["option_b"],
+                    "C": r["option_c"], "D": r["option_d"]},
+    } for r in rows]
+    prompt = (
+        "سوال‌های زیر را از نظر املا، نگارش و تایپ بازبینی کن. برای هر "
+        "سوال فقط اصلاح‌های لازم را پیشنهاد بده؛ اگر سوالی اشکالی ندارد "
+        "آن را نیاور. فقط همین JSON را برگردان، بدون هیچ متن دیگری:\n"
+        '{"1": [{"field": "stem", "original": "...", "suggested": "...", '
+        '"reason": "..."}], ...}\n'
+        'مقدار field فقط یکی از این‌هاست: "stem" برای صورت سوال، '
+        '"option_a" تا "option_d" برای گزینه‌ها.\n\n'
+        + json.dumps(items, ensure_ascii=False)
+    )
+    try:
+        data = parse_json_response(
+            complete_any(provider_or_list, _PROOFREAD_SYSTEM, prompt))
+    except AIProviderError as exc:
+        if getattr(exc, "all_failed", False):
+            raise ExamQuestionsError(str(exc)) from exc
+        logger.warning("proofread batch failed: %s", exc)
+        return {}
+    out: dict[int, list[dict]] = {}
+    if not isinstance(data, dict):
+        return out
+    for key, value in data.items():
+        try:
+            num = int(key)
+        except (TypeError, ValueError):
+            continue
+        if num not in wanted or not isinstance(value, list):
+            continue
+        suggestions: list[dict] = []
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            field = str(item.get("field") or "").strip()
+            if field not in _PROOFREAD_FIELDS:
+                continue
+            original = item.get("original")
+            suggested = item.get("suggested")
+            if not isinstance(original, str) or not isinstance(suggested, str):
+                continue
+            if not original.strip() or not suggested.strip():
+                continue
+            suggestions.append({
+                "field": field,
+                # Verbatim: never normalize digits or whitespace here.
+                "original": original, "suggested": suggested,
+                "reason": str(item.get("reason") or "").strip(),
+            })
+        if suggestions:
+            out[num] = suggestions
+    return out
+
+
+def _answer_batch(provider_or_list, rows: list[dict]
+                  ) -> dict[int, str | None]:
+    """One AI call for up to 10 questions: answer each four-choice item.
+
+    Returns {question_number: "A"|"B"|"C"|"D"|None} — None means the
+    model judged the question undeterminable from stem + options
+    (never an invented letter). A batch whose AI reply is not valid
+    JSON contributes nothing. When every provider in a list fails,
+    the all-fail reason is raised as :class:`ExamQuestionsError`.
+    Nothing is stored or logged here beyond the warning.
+    """
+    if provider_or_list is None or not rows:
+        return {}
+    wanted = {r["number"] for r in rows}
+    items = [{
+        "number": r["number"],
+        "question": r["question_text"],
+        "options": {"A": r["option_a"], "B": r["option_b"],
+                    "C": r["option_c"], "D": r["option_d"]},
+    } for r in rows]
+    prompt = (
+        "به هر سوال زیر جواب بده. فقط همین JSON را برگردان، بدون هیچ "
+        'متن دیگری: {"1": "A", "2": null, ...}\n'
+        "اگر جواب سوالی از روی صورت سوال و گزینه‌ها قطعی نیست، به‌جای "
+        "حدس زدن مقدار null بگذار.\n\n"
+        + json.dumps(items, ensure_ascii=False)
+    )
+    try:
+        data = parse_json_response(
+            complete_any(provider_or_list, _ANSWER_SYSTEM, prompt))
+    except AIProviderError as exc:
+        if getattr(exc, "all_failed", False):
+            raise ExamQuestionsError(str(exc)) from exc
+        logger.warning("answer batch failed: %s", exc)
+        return {}
+    out: dict[int, str | None] = {}
+    if not isinstance(data, dict):
+        return out
+    for key, value in data.items():
+        try:
+            num = int(key)
+        except (TypeError, ValueError):
+            continue
+        if num not in wanted:
+            continue
+        if value is None:
+            out[num] = None
+        elif isinstance(value, str) and value.strip().upper() in _ANSWER_LETTERS:
+            out[num] = value.strip().upper()
     return out
 
 

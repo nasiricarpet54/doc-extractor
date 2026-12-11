@@ -52,7 +52,8 @@ from app.ai_provider import (AIProviderError, complete,
                              short_reason)
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
-from app.exam_questions import (ExamQuestionsError, build_exam_questions,
+from app.exam_questions import (ExamQuestionsError, _answer_batch,
+                                _proofread_batch, build_exam_questions,
                                 descriptive_to_mcq, parse_key_text,
                                 wrap_image_to_pdf)
 from app.excel_questions import (ExcelQuestionsError,
@@ -1377,6 +1378,147 @@ async def descriptive_to_mcq_endpoint(text: str = Form(""),
         logger.exception("descriptive-to-mcq failed")
         return {"ok": False, "error": "تبدیل سوال ناموفق شد — دوباره تلاش کن."}
     return {"ok": True, "question": question}
+
+
+def _validate_mcq_rows(raw: list) -> list[dict]:
+    """Validate the shared {number, question_text, options: [4]} rows
+    the proofread/answer endpoints take (same shape as
+    /api/explain-questions minus correct_option). Invalid items
+    (missing/empty stem, not exactly 4 distinct non-empty options)
+    are skipped, never errors. Options may also arrive as a dict
+    {A..D}, as the explain endpoint accepts."""
+    rows: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            number = int(item.get("number"))
+        except (TypeError, ValueError):
+            continue
+        q_text = re.sub(r"\s+", " ", str(item.get("question_text") or "")).strip()
+        raw_opts = item.get("options")
+        if isinstance(raw_opts, dict):
+            raw_opts = [raw_opts.get(k) for k in ("A", "B", "C", "D")]
+        if not isinstance(raw_opts, list) or len(raw_opts) != 4:
+            continue
+        opts = [re.sub(r"\s+", " ", str(o or "")).strip() for o in raw_opts]
+        if len(set(opts)) != 4 or any(not o for o in opts):
+            continue
+        if not q_text:
+            continue
+        rows.append({"number": number, "question_text": q_text,
+                     "option_a": opts[0], "option_b": opts[1],
+                     "option_c": opts[2], "option_d": opts[3]})
+    return rows
+
+
+def _resolve_endpoint_providers(ai_providers: str):
+    """The Mini App Worker's failover list, else the server default —
+    the same resolution /api/explain-questions uses. Returns a
+    Provider, a list of Providers, or None when nothing is
+    configured."""
+    providers = parse_providers_list(ai_providers)
+    provider_or_list = list(providers) if providers else None
+    if provider_or_list is None:
+        try:
+            provider_or_list = resolve_provider("", None)
+        except AIProviderError:
+            provider_or_list = None
+    return provider_or_list
+
+
+_NO_PROVIDER_ERROR = ("هیچ ارائه‌دهنده‌ای برای هوش مصنوعی پیکربندی "
+                      "نشده است — در تب هوش مصنوعی پنل، ارائه‌دهنده "
+                      "اضافه کن.")
+
+
+@app.post("/api/proofread-questions")
+async def proofread_questions_endpoint(questions: str = Form(""),
+                                       ai_providers: str = Form("")):
+    """Proofread up to 50 four-choice questions with AI (spelling /
+    grammar / typos only — meaning and digits are never changed).
+    Form fields: questions (a JSON array of {number, question_text,
+    options: [a, b, c, d]} — at most 50), ai_providers (the Mini App
+    Worker's configured failover list, as JSON — same shape as
+    /api/explain-questions). One AI call per 10 questions. ALWAYS
+    returns HTTP 200 JSON: {"ok": true, "suggestions": {number:
+    [{field, original, suggested, reason}, ...]}, "proofread": N,
+    "requested": M} on success — "proofread" counts the questions
+    with at least one suggestion. {"ok": false, "error": <short
+    Persian message>} when no provider is configured, every provider
+    fails, or the input is unusable. A batch whose AI reply is not
+    valid JSON contributes no suggestions for those questions; the
+    other batches still return. Invalid rows are skipped, never
+    errors. Nothing here is stored or logged."""
+    try:
+        raw = json.loads(questions or "[]")
+    except Exception:  # noqa: BLE001 - unparsable input is a client error
+        return {"ok": False, "error": "فهرست سوال‌ها معتبر نیست."}
+    if not isinstance(raw, list) or not raw:
+        return {"ok": False, "error": "فهرست سوال‌ها خالی است."}
+    if len(raw) > 50:
+        return {"ok": False, "error": "حداکثر ۵۰ سوال در هر درخواست."}
+    rows = _validate_mcq_rows(raw)
+    if not rows:
+        return {"ok": False, "error": "هیچ سوال معتبری برای بازبینی نیست."}
+    provider_or_list = _resolve_endpoint_providers(ai_providers)
+    if provider_or_list is None:
+        return {"ok": False, "error": _NO_PROVIDER_ERROR}
+    suggestions: dict[int, list[dict]] = {}
+    try:
+        for i in range(0, len(rows), 10):
+            suggestions.update(
+                _proofread_batch(provider_or_list, rows[i:i + 10]))
+    except ExamQuestionsError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True,
+            "suggestions": {str(k): v for k, v in suggestions.items()},
+            "proofread": len(suggestions), "requested": len(rows)}
+
+
+@app.post("/api/answer-questions")
+async def answer_questions_endpoint(questions: str = Form(""),
+                                    ai_providers: str = Form("")):
+    """Answer up to 50 four-choice questions with AI. Form fields:
+    questions (a JSON array of {number, question_text, options:
+    [a, b, c, d]} — at most 50), ai_providers (the Mini App Worker's
+    configured failover list, as JSON — same shape as
+    /api/explain-questions). One AI call per 10 questions. ALWAYS
+    returns HTTP 200 JSON: {"ok": true, "answers": {number:
+    "A"|"B"|"C"|"D"|null}, "answered": N, "requested": M} on success
+    — a null answer means the model judged the question
+    undeterminable (never an invented letter); "answered" counts the
+    questions the model answered with a letter. {"ok": false,
+    "error": <short Persian message>} when no provider is configured,
+    every provider fails, or the input is unusable. A batch whose AI
+    reply is not valid JSON contributes no answers for those
+    questions; the other batches still return. Invalid rows are
+    skipped, never errors. Nothing here is stored or logged."""
+    try:
+        raw = json.loads(questions or "[]")
+    except Exception:  # noqa: BLE001 - unparsable input is a client error
+        return {"ok": False, "error": "فهرست سوال‌ها معتبر نیست."}
+    if not isinstance(raw, list) or not raw:
+        return {"ok": False, "error": "فهرست سوال‌ها خالی است."}
+    if len(raw) > 50:
+        return {"ok": False, "error": "حداکثر ۵۰ سوال در هر درخواست."}
+    rows = _validate_mcq_rows(raw)
+    if not rows:
+        return {"ok": False, "error": "هیچ سوال معتبری برای پاسخ نیست."}
+    provider_or_list = _resolve_endpoint_providers(ai_providers)
+    if provider_or_list is None:
+        return {"ok": False, "error": _NO_PROVIDER_ERROR}
+    answers: dict[int, str | None] = {}
+    try:
+        for i in range(0, len(rows), 10):
+            answers.update(
+                _answer_batch(provider_or_list, rows[i:i + 10]))
+    except ExamQuestionsError as exc:
+        return {"ok": False, "error": str(exc)}
+    answered = sum(1 for v in answers.values() if v is not None)
+    return {"ok": True,
+            "answers": {str(k): v for k, v in answers.items()},
+            "answered": answered, "requested": len(rows)}
 
 
 @app.get("/api/telegram-status")
