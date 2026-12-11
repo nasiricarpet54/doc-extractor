@@ -53,7 +53,8 @@ from app.ai_provider import (AIProviderError, complete,
 from app.concepts import split_chapters
 from app.exam_bundle import ExamBundleError, build_exam_bundle
 from app.exam_questions import (ExamQuestionsError, _answer_batch,
-                                _proofread_batch, build_exam_questions,
+                                _explain_batch, _proofread_batch,
+                                build_exam_questions,
                                 descriptive_to_mcq, parse_key_text,
                                 wrap_image_to_pdf)
 from app.excel_questions import (ExcelQuestionsError,
@@ -1380,6 +1381,90 @@ async def descriptive_to_mcq_endpoint(text: str = Form(""),
     return {"ok": True, "question": question}
 
 
+@app.post("/api/explain-questions")
+async def explain_questions_endpoint(questions: str = Form(""),
+                                     ai_providers: str = Form("")):
+    """Phase-2 wave 3 (3-4) — complete missing explanations with AI,
+    only on the reviewer's explicit bulk choice in the Mini App panel.
+    Form fields: questions (a JSON array of {number, question_text,
+    options: {A..D} or [a, b, c, d], correct_option} — at most 50),
+    ai_providers (the Mini App Worker's configured failover list, as
+    JSON — same shape as /api/exam-questions). ALWAYS returns HTTP
+    200 JSON: {"ok": true, "explanations": {number: text},
+    "completed": N, "requested": M} on success; {"ok": false,
+    "error": <short Persian message>} when no provider is configured,
+    every provider fails, or the input is unusable. A failure never
+    fabricates an explanation — the Mini App keeps the rows
+    explanation-less so they can be retried. Nothing here is stored
+    or activated: the Worker writes the returned explanations back
+    with explanation_source="ai" and leaves every row PENDING_REVIEW.
+    The text is never stored or logged here."""
+    try:
+        raw = json.loads(questions or "[]")
+    except Exception:  # noqa: BLE001 - unparsable input is a client error
+        return {"ok": False, "error": "فهرست سوال‌ها معتبر نیست."}
+    if not isinstance(raw, list) or not raw:
+        return {"ok": False, "error": "فهرست سوال‌ها خالی است."}
+    if len(raw) > 50:
+        return {"ok": False, "error": "حداکثر ۵۰ سوال در هر درخواست."}
+    rows: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            number = int(item.get("number"))
+        except (TypeError, ValueError):
+            continue
+        q_text = re.sub(r"\s+", " ", str(item.get("question_text") or "")).strip()
+        raw_opts = item.get("options")
+        if isinstance(raw_opts, dict):
+            raw_opts = [raw_opts.get(k) for k in ("A", "B", "C", "D")]
+        if not isinstance(raw_opts, list) or len(raw_opts) != 4:
+            continue
+        opts = [re.sub(r"\s+", " ", str(o or "")).strip() for o in raw_opts]
+        if len(set(opts)) != 4 or any(not o for o in opts):
+            continue
+        corr = (str(item.get("correct_option") or "").strip().upper()
+                or None)
+        if corr not in ("A", "B", "C", "D") or not q_text:
+            continue
+        rows.append({"number": number, "question_text": q_text,
+                     "option_a": opts[0], "option_b": opts[1],
+                     "option_c": opts[2], "option_d": opts[3],
+                     "correct_option": corr})
+    if not rows:
+        return {"ok": False, "error": "هیچ سوال معتبری برای توضیح نیست."}
+    providers = parse_providers_list(ai_providers)
+    provider_or_list = list(providers) if providers else None
+    if provider_or_list is None:
+        try:
+            provider_or_list = resolve_provider("", None)
+        except AIProviderError:
+            provider_or_list = None
+    if provider_or_list is None:
+        return {"ok": False,
+                "error": "هیچ ارائه‌دهنده‌ای برای هوش مصنوعی پیکربندی "
+                         "نشده است — در تب هوش مصنوعی پنل، ارائه‌دهنده "
+                         "اضافه کن."}
+    explanations: dict[int, str] = {}
+    try:
+        # One AI call per 8 questions (the batch size _explain_batch
+        # is written for); a dead-AI failure raises the Persian
+        # all-fail reason and fails the whole call — nothing partial
+        # is written back by the caller. The batch call is synchronous
+        # (HTTP provider call), so it runs in a worker thread: on the
+        # event loop it would wedge the whole server for the call's
+        # duration (observed in the 0.22.0 deploy).
+        for i in range(0, len(rows), 8):
+            explanations.update(await asyncio.to_thread(
+                _explain_batch, provider_or_list, rows[i:i + 8]))
+    except ExamQuestionsError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True,
+            "explanations": {str(k): v for k, v in explanations.items()},
+            "completed": len(explanations), "requested": len(rows)}
+
+
 def _validate_mcq_rows(raw: list) -> list[dict]:
     """Validate the shared {number, question_text, options: [4]} rows
     the proofread/answer endpoints take (same shape as
@@ -1466,9 +1551,12 @@ async def proofread_questions_endpoint(questions: str = Form(""),
         return {"ok": False, "error": _NO_PROVIDER_ERROR}
     suggestions: dict[int, list[dict]] = {}
     try:
+        # The batch call is synchronous (HTTP provider call): run it
+        # in a worker thread so a slow provider cannot wedge the
+        # event loop and hang every other endpoint (0.22.0 incident).
         for i in range(0, len(rows), 10):
-            suggestions.update(
-                _proofread_batch(provider_or_list, rows[i:i + 10]))
+            suggestions.update(await asyncio.to_thread(
+                _proofread_batch, provider_or_list, rows[i:i + 10]))
     except ExamQuestionsError as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True,
@@ -1510,9 +1598,11 @@ async def answer_questions_endpoint(questions: str = Form(""),
         return {"ok": False, "error": _NO_PROVIDER_ERROR}
     answers: dict[int, str | None] = {}
     try:
+        # Synchronous provider call — worker thread, as above: never
+        # block the event loop on a slow AI provider.
         for i in range(0, len(rows), 10):
-            answers.update(
-                _answer_batch(provider_or_list, rows[i:i + 10]))
+            answers.update(await asyncio.to_thread(
+                _answer_batch, provider_or_list, rows[i:i + 10]))
     except ExamQuestionsError as exc:
         return {"ok": False, "error": str(exc)}
     answered = sum(1 for v in answers.values() if v is not None)
