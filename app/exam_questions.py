@@ -1599,8 +1599,20 @@ def build_exam_questions(result: dict, spec: dict,
             expl_map = {}
         for row in rows:
             if not row["correct_option"]:
+                # A keyless row keeps what was read (stem, options,
+                # chapter, page) so the Mini App can AI-answer it
+                # (its rescue needs stem + 4 options) or review can
+                # create it by hand pre-filled. Dropping the text
+                # here made 219 keyless shinion questions (2026-12-12)
+                # unrescuable: rejected with nothing to rescue.
                 rejected.append({"number": row["number"],
-                                 "error": "no answer key for this question"})
+                                 "error": "no answer key for this question",
+                                 "source_page": row["source_page"],
+                                 "chapter": row.get("chapter"),
+                                 "question_text": row["question_text"],
+                                 "options": [row["option_a"], row["option_b"],
+                                             row["option_c"], row["option_d"]],
+                                 "topic_suggested": row.get("topic_suggested")})
                 continue
             expl = (row.get("explanation") or "").strip() or expl_map.get(row["number"], "")
             # Difficulty / chapter from the source headings when the

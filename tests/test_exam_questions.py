@@ -973,3 +973,36 @@ def test_endpoint_ai_test_success_and_failure(isolated_jobs, monkeypatch):
                               "model": "m"})
         assert r.status_code == 200
         assert r.json()["ok"] is False
+
+
+def test_build_extract_keyless_rejected_carries_stem_and_options():
+    """A keyless printed question keeps its stem + options on the
+    rejected entry (2026-12-12 shinion file: 219 keyless rows
+    carried nothing, so the Mini App's AI-answers rescue — built
+    exactly for keyless questions — never saw them). The embedded
+    «پاسخنامه» key section still answers the keyed question."""
+    text = """-1 سوال کلیددار چیست؟
+الف - یک
+ب - دو
+ج - سه
+د - چهار
+-2 سوال بدون کلید چیست؟
+الف - پنج
+ب - شش
+ج - هفت
+د - هشت
+پاسخنامه
+1-ج
+"""
+    out = build_exam_questions(
+        _result_from_text(text),
+        {"mode": "extract", "grade": "خدمات", "subject": "مراقبت و زیبایی"},
+        provider=None)
+    assert len(out["questions"]) == 1
+    assert out["questions"][0]["correct_option"] == "C"
+    assert len(out["rejected"]) == 1
+    r = out["rejected"][0]
+    assert r["error"] == "no answer key for this question"
+    assert r["question_text"] == "سوال بدون کلید چیست؟"
+    assert r["options"] == ["پنج", "شش", "هفت", "هشت"]
+    assert r["source_page"] == 1
