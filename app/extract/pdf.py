@@ -70,9 +70,9 @@ from .common import (ARABIC_LETTER, clean_text, count_words, detect_align,
                      to_superscript, visual_line_to_logical)
 # Dual-engine OCR helpers (reading-order sort, clean/merge, compare):
 # app/extract/dual_ocr.py imports only .common, so no cycle.
-from .dual_ocr import (_sort_lines_reading_order, _x_overlap,
-                       compare_readings, compare_three_readings,
-                       merge_lines_to_blocks)
+from .dual_ocr import (_QUESTION_LIKE_RE, _sort_lines_reading_order,
+                       _x_overlap, compare_readings,
+                       compare_three_readings, merge_lines_to_blocks)
 
 OCR_MIN_CHARS = 20
 OCR_DPI = 300
@@ -1335,7 +1335,11 @@ def _group_lines(lines: list[dict], body_size: float,
             or _line_style(ln)["color"] != bstyle["color"]
             or _line_style(ln)["align"] != bstyle["align"]
             for ln in blines)
-        if varies:
+        # Hidden-key geometry: exam-like blocks (numbered stem /
+        # option marker) keep per-line bboxes+styles even when the
+        # style is uniform, so each option can be located later.
+        if varies or any(_QUESTION_LIKE_RE.search(ln["text"])
+                         for ln in blines):
             b["lines"] = [{"text": ln["text"],
                            "bbox": [round(v, 1) for v in ln["bbox"]],
                            "style": _line_style(ln)} for ln in blines]

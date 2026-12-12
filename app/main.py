@@ -571,6 +571,15 @@ def _run_exam_questions_step(job_id: str, result: dict, spec: dict,
     try:
         provider_or_list = _resolve_job_provider(
             job, custom_provider, preset_api_key, ai_providers)
+        # Hidden keys (underline/bold/color) need the source PDF's
+        # geometry: the fresh upload's input.pdf, or the source
+        # job's when reusing an extracted book. Passed on a spec
+        # copy so the persisted spec never carries a local path.
+        spec = dict(spec)
+        src_dir = _job_dir(spec["source_job_id"]) \
+            if spec.get("source_job_id") else _job_dir(job_id)
+        if (src_dir / "input.pdf").exists():
+            spec["_source_pdf_path"] = str(src_dir / "input.pdf")
         payload = build_exam_questions(result, spec, provider_or_list)
         payload["source"]["job_id"] = job_id
         if spec.get("source_job_id"):

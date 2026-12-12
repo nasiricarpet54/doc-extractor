@@ -51,7 +51,22 @@ Output shape (``exam-questions.json``)::
        App stages them and designs four-choice questions from them
        with AI, never inserting them as-is),
      "counts": {"parsed": N, "accepted": M, "rejected": K,
-                "without_explanation": W, "descriptive": D}}
+                "without_explanation": W, "descriptive": D,
+                "hidden_keys": H, "underline_keys": U,
+                "bold_keys": B, "color_keys": C,
+                "hidden_key_ambiguous": A,
+                "underline_ambiguous": A}}
+
+Hidden keys: a keyless row whose correct option is underlined,
+bold, or differently colored in the source PDF (spec
+``_source_pdf_path``, set by main.py from the job's input.pdf) is
+filled from that signal and carries ``answer_source`` =
+``"underlined"`` | ``"bold"`` | ``"colored"`` (strongest agreeing
+signal, in that order; None for a printed key). Signals are judged
+on the four sibling options only, fail-closed: conflicting or
+multiple standouts stay keyless and count as
+``hidden_key_ambiguous``. A printed key always wins — hidden
+signals never overwrite one. See app/hidden_keys.py.
 
 ``without_explanation`` counts accepted rows whose ``explanation`` is
 empty — only ``mode == "extract"`` can produce those (best-effort AI);
@@ -76,6 +91,7 @@ from .ai_generate import parse_json_response
 from .ai_provider import (AIProviderError, Provider, complete,
                           complete_any, complete_with_fallback)
 from .concepts import _is_chapter_heading, split_chapters
+from .hidden_keys import HiddenKeyAnalyzer, apply_hidden_keys, option_markers
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +251,7 @@ _PUNCT_ONLY_RE = re.compile(r"^[\s\-–—ـ\.\)\(:؛,]+$")
 _OPT_RE = re.compile(
     r"^\s*(الف|ب|ج|د|[1-4۱-۴]|[A-Da-d])(?=[\s\-–—\.\)\(\u0640:]|$)\s*(.+)$")
 _OPT_INLINE_RE = re.compile(
-    r"(الف|ب|ج|د)\s*[\.\)\(\-:ـ]\s*")
+    r"(?<![^\s])(الف|ب|ج|د|[A-Da-d])\s*[\.\)\(\-:ـ]\s*")
 # Tourism-book layout (deterministic, no AI): competency sections,
 # difficulty sub-headings, bare-letter keys, bare options.
 _COMPETENCY_RE = re.compile(
@@ -284,6 +300,46 @@ def _page_lines(result: dict) -> list[tuple[int, str]]:
                 if ln.strip():
                     lines.append((page_no, ln))
     return lines
+
+
+def _page_line_meta(result: dict) -> list[dict | None]:
+    """Per-line geometry/style, parallel to :func:`_page_lines`.
+
+    Hidden-key signals are judged from each option's line box/style
+    (app/hidden_keys.py), so the flattened lines need their geometry:
+    page, bbox, style, and — on visual-line blocks from
+    :mod:`app.hidden_keys` — the per-option segments. A block's
+    ``lines`` entries pair with its text lines by index when the
+    counts agree; otherwise the block bbox/style is the (coarser)
+    fallback. The flattening mirrors ``_page_lines`` exactly, so
+    index i here is line i there (the ``_option_refs`` indices)."""
+    meta: list[dict | None] = []
+    for page in result.get("pages", []):
+        pg = page.get("page")
+        for block in page.get("blocks", []):
+            bt = block.get("type")
+            if bt not in ("text", "heading", "table"):
+                continue
+            if bt == "table":
+                for _row in block.get("rows") or []:
+                    meta.append(None)
+                continue
+            text_lines = (block.get("text") or "").split("\n")
+            block_lines = block.get("lines") or []
+            paired = block_lines if len(block_lines) == len(
+                text_lines) else []
+            for i, ln in enumerate(text_lines):
+                if not ln.strip():
+                    continue
+                entry = paired[i] if i < len(paired) else {}
+                m = {"page": pg,
+                     "bbox": entry.get("bbox") or block.get("bbox"),
+                     "style": entry.get("style")
+                     or block.get("style") or {}}
+                if len(text_lines) == 1 and block.get("segments"):
+                    m["segments"] = block["segments"]
+                meta.append(m)
+    return meta
 
 
 def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[list[dict], list[dict]]:
@@ -492,11 +548,32 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 pass  # marked option inside a bare block: normal branch
             elif _is_plain(line):
                 cur["options"].append(line)
+                cur["_option_refs"].append([(li, None)])
                 if len(cur["options"]) > 4:
                     cur["options"] = cur["options"][:4]
+                    cur["_option_refs"] = cur["_option_refs"][:4]
                 continue
             else:
                 flush()
+        # Several options on one line (the Shinion layout: 4, 2 or 1
+        # per line): split at each option marker. This must run
+        # BEFORE the single-option branch, which would otherwise
+        # swallow the whole row as option الف's text.
+        if cur is not None and len(cur["options"]) < 4 \
+                and len(_OPT_INLINE_RE.findall(line)) >= 2:
+            parts = _OPT_INLINE_RE.split(line)
+            # split() yields [before, letter, text, letter, text, ...]
+            ordinal = -1
+            for i in range(1, len(parts) - 1, 2):
+                ordinal += 1
+                text = _option_text(parts[i + 1])
+                if text:
+                    cur["options"].append(text)
+                    cur["_option_refs"].append([(li, ordinal)])
+            if len(cur["options"]) > 4:
+                cur["options"] = cur["options"][:4]
+                cur["_option_refs"] = cur["_option_refs"][:4]
+            continue
         m = _OPT_RE.match(line)
         if m and cur is not None and len(cur["options"]) < 4:
             letter = _norm_option_letter(m.group(1))
@@ -505,21 +582,12 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 # Options must arrive in الف/ب/ج/د order; a repeat starts
                 # a new option only if we already have all four.
                 cur["options"].append(text)
+                markers = option_markers(line)
+                cur["_option_refs"].append(
+                    [(li, 0 if markers else None)])
                 if len(cur["options"]) > 4:
                     cur["options"] = cur["options"][:4]
-            continue
-        # All four options on one line (some PDFs lay them out in a row):
-        # split the line at each option marker.
-        if cur is not None and len(cur["options"]) < 4 \
-                and len(_OPT_INLINE_RE.findall(line)) >= 2:
-            parts = _OPT_INLINE_RE.split(line)
-            # split() yields [before, letter, text, letter, text, ...]
-            for i in range(1, len(parts) - 1, 2):
-                text = _clean(parts[i + 1])
-                if text:
-                    cur["options"].append(text)
-            if len(cur["options"]) > 4:
-                cur["options"] = cur["options"][:4]
+                    cur["_option_refs"] = cur["_option_refs"][:4]
             continue
         m = _Q_START_RE.match(line)
         if m:
@@ -538,7 +606,8 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
             last_num = num
             section_numbered = True
             cur = {"number": num, "question_text": stem,
-                   "options": [], "source_page": page_no,
+                   "options": [], "_option_refs": [],
+                   "source_page": page_no,
                    "explanation": None, "image_name": None,
                    "difficulty": cur_difficulty, "chapter": cur_chapter}
             continue
@@ -560,7 +629,8 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 last_num = num
                 section_numbered = True
                 cur = {"number": num, "question_text": "",
-                       "options": [], "source_page": page_no,
+                       "options": [], "_option_refs": [],
+                       "source_page": page_no,
                        "explanation": None, "image_name": None,
                        "difficulty": cur_difficulty, "chapter": cur_chapter}
             continue
@@ -576,7 +646,8 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 flush()
                 last_num += 1
                 cur = {"number": last_num, "question_text": line,
-                       "options": [], "source_page": page_no,
+                       "options": [], "_option_refs": [],
+                       "source_page": page_no,
                        "explanation": None, "image_name": None,
                        "difficulty": cur_difficulty, "chapter": cur_chapter}
                 continue
@@ -584,7 +655,8 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 flush()
                 last_num += 1
                 cur = {"number": last_num, "question_text": line,
-                       "options": [], "source_page": page_no,
+                       "options": [], "_option_refs": [],
+                       "source_page": page_no,
                        "explanation": None, "image_name": None,
                        "difficulty": cur_difficulty, "chapter": cur_chapter}
                 bare_mode = True
@@ -602,6 +674,8 @@ def parse_exam_text(result: dict, key: dict[int, str] | None = None) -> tuple[li
                 cur["question_text"] += " " + line
             else:
                 cur["options"][-1] += " " + line
+                if cur["_option_refs"]:
+                    cur["_option_refs"][-1].append((li, None))
     flush()
 
     for row in rows:
@@ -1566,17 +1640,48 @@ def build_exam_questions(result: dict, spec: dict,
     rejected: list[dict] = []
     descriptive: list[dict] = []
     without_explanation = 0
+    hidden_ambiguous = 0
     if mode == "extract":
         key = dict(spec.get("key") or {})
         if spec.get("key_text"):
             key.update(parse_key_text(spec["key_text"]))
         rows, parse_rejected = parse_exam_text(result, key)
+        # Hidden keys (underline / bold / different color on the
+        # correct option — see app/hidden_keys.py). The geometry
+        # lives in the source PDF, which main.py passes as
+        # spec["_source_pdf_path"] (tests may pass "source_pdf_path").
+        # A born-digital PDF also gets a visual-line parse: the
+        # extraction result's fragmented block order garbles
+        # inline-option layouts, so when the visual parse is at
+        # least as complete AND hidden signals are present, it wins
+        # (it also carries the per-option segment geometry the
+        # signals are judged from). Printed keys are already on the
+        # rows at this point and are never overwritten — hidden
+        # signals only fill keyless rows.
+        analyzer = None
+        chosen = result
+        pdf_path = spec.get("_source_pdf_path") \
+            or spec.get("source_pdf_path")
+        if pdf_path and Path(pdf_path).exists():
+            analyzer = HiddenKeyAnalyzer(pdf_path)
+            visual = analyzer.visual_result()
+            if visual is not None and analyzer.has_signals:
+                v_rows, v_rejected = parse_exam_text(visual, key)
+                if v_rows and len(v_rows) >= len(rows):
+                    rows, parse_rejected, chosen = \
+                        v_rows, v_rejected, visual
         rejected.extend(parse_rejected)
+        try:
+            hidden_ambiguous = apply_hidden_keys(
+                rows, _page_line_meta(chosen), analyzer)
+        finally:
+            if analyzer is not None:
+                analyzer.close()
         # Descriptive questions (no options / fewer than 4, no key):
         # staged by the Mini App, never inserted as-is. A question
         # the parser already read as a printed MCQ is never staged —
         # overlap is judged on the normalised stem.
-        descriptive = parse_descriptive_text(result)
+        descriptive = parse_descriptive_text(chosen)
         parsed_stems = {_clean(r["question_text"]) for r in rows}
         descriptive = [d for d in descriptive
                        if not any(d["question_text"] == s
@@ -1631,6 +1736,10 @@ def build_exam_questions(result: dict, spec: dict,
                 "option_a": row["option_a"], "option_b": row["option_b"],
                 "option_c": row["option_c"], "option_d": row["option_d"],
                 "correct_option": row["correct_option"],
+                # Hidden-key origin ("underlined"/"bold"/"colored")
+                # when the key came from a signal inside the
+                # question; None for a printed key.
+                "answer_source": row.get("answer_source"),
                 "explanation": expl,
                 "image_url": ("images/" + row["image_name"]) if row.get("image_name") else None,
                 "source_page": row["source_page"],
@@ -1707,6 +1816,26 @@ def build_exam_questions(result: dict, spec: dict,
     # at most 500 rows per upload, so a book with more printed
     # questions still needs a follow-up import path.)
     returned = questions if mode == "extract" else questions[:count]
+    # Hidden-key counts (always present): per answer_source among
+    # the accepted rows, their total, and the rows whose signals
+    # were ambiguous/conflicting (left keyless, never guessed).
+    # underline_ambiguous is the compatibility alias of
+    # hidden_key_ambiguous.
+    hidden_counts = {"underlined": 0, "bold": 0, "colored": 0}
+    for q in returned:
+        if q.get("answer_source") in hidden_counts:
+            hidden_counts[q["answer_source"]] += 1
+    counts = {"parsed": len(questions) + len(rejected),
+              "accepted": len(returned),
+              "rejected": len(rejected),
+              "without_explanation": without_explanation,
+              "descriptive": len(descriptive),
+              "hidden_keys": sum(hidden_counts.values()),
+              "underline_keys": hidden_counts["underlined"],
+              "bold_keys": hidden_counts["bold"],
+              "color_keys": hidden_counts["colored"],
+              "hidden_key_ambiguous": hidden_ambiguous,
+              "underline_ambiguous": hidden_ambiguous}
     return {
         "mode": mode,
         "grade": grade, "subject": subject, "chapter": chapter,
@@ -1715,9 +1844,5 @@ def build_exam_questions(result: dict, spec: dict,
         "questions": returned,
         "rejected": rejected,
         "descriptive": descriptive,
-        "counts": {"parsed": len(questions) + len(rejected),
-                   "accepted": len(returned),
-                   "rejected": len(rejected),
-                   "without_explanation": without_explanation,
-                   "descriptive": len(descriptive)},
+        "counts": counts,
     }

@@ -265,7 +265,11 @@ def test_build_extract_returns_all_questions():
         {"mode": "extract", "grade": "—", "subject": "گردشگری",
          "chapter": "مقدمه", "count": 8}, provider=None)
     assert out["counts"] == {"parsed": 12, "accepted": 12, "rejected": 0,
-                             "without_explanation": 12, "descriptive": 0}
+                             "without_explanation": 12, "descriptive": 0,
+                             "hidden_keys": 0, "underline_keys": 0,
+                             "bold_keys": 0, "color_keys": 0,
+                             "hidden_key_ambiguous": 0,
+                             "underline_ambiguous": 0}
     assert len(out["questions"]) == 12
     assert all(q["correct_option"] == "B" for q in out["questions"])
     assert all(q["chapter"] == "بخش یک" for q in out["questions"])
@@ -566,7 +570,11 @@ def test_endpoint_extract_no_providers_reaches_done(isolated_jobs):
         assert body["mode"] == "extract"
         assert body["counts"] == {"parsed": 2, "accepted": 2,
                                   "rejected": 0, "without_explanation": 2,
-                                  "descriptive": 0}
+                                  "descriptive": 0, "hidden_keys": 0,
+                                  "underline_keys": 0, "bold_keys": 0,
+                                  "color_keys": 0,
+                                  "hidden_key_ambiguous": 0,
+                                  "underline_ambiguous": 0}
         assert all(q["explanation"] == "" for q in body["questions"])
         assert all(validate_miniapp_question(q, require_explanation=False)
                    is None for q in body["questions"])

@@ -46,6 +46,13 @@ from .common import (ARABIC_LETTER, clean_text, detect_align,
 # render pixels at this DPI and are converted to points here.
 OCR_DPI = 300
 
+# A line that makes its block exam-like (numbered stem / option
+# marker) — such blocks keep per-line bboxes for hidden-key
+# detection (app/hidden_keys.py).
+_QUESTION_LIKE_RE = re.compile(
+    r"^\s*[-–—]?\s*[0-9۰-۹٠-٩]+\s*[\.\)\-ـ]\s|"
+    r"(?<![^\s])(الف|ب|ج|د|[A-Da-d])\s*[-–—\.\)\(\:]")
+
 
 def _median(values: list[float]) -> float:
     if not values:
@@ -145,11 +152,22 @@ def merge_lines_to_blocks(lines: list[dict]) -> list[dict]:
                                 max(prev["bbox"][2], ln["bbox"][2]),
                                 max(prev["bbox"][3], ln["bbox"][3])]
                 prev["_langs"].append(ln["lang"])
+                prev["_lines"].append(ln)
                 continue
         blocks.append({"type": "text", "text": ln["text"], "bbox": ln["bbox"],
-                       "lang": ln["lang"], "ocr": True, "_langs": [ln["lang"]]})
+                       "lang": ln["lang"], "ocr": True, "_langs": [ln["lang"]],
+                       "_lines": [ln]})
     for b in blocks:
         langs = b.pop("_langs")
+        block_lines = b.pop("_lines")
+        # Hidden-key geometry: a block that looks like exam material
+        # (a numbered stem or an option marker) keeps its per-line
+        # bboxes, so the exam parser can locate each option on the
+        # scanned page. Other blocks stay lean.
+        if any(_QUESTION_LIKE_RE.search(ln["text"])
+               for ln in block_lines):
+            b["lines"] = [{"text": ln["text"], "bbox": ln["bbox"]}
+                          for ln in block_lines]
         b["lang"] = "fa" if langs.count("fa") >= langs.count("en") else "en"
         est_size = round((b["bbox"][3] - b["bbox"][1]) / 1.2, 1)
         n_lines = b["text"].count("\n") + 1
